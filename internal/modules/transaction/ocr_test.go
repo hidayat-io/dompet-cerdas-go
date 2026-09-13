@@ -187,14 +187,17 @@ func TestAnalyzeReceipt_SendsCompressedBytes(t *testing.T) {
 	}
 }
 
-func TestNormalizeReceiptData_KeepsProvidedValues(t *testing.T) {
+func TestNormalizeReceiptData_AlwaysDefaultsDateToToday(t *testing.T) {
 	got := NormalizeReceiptData(domain.ReceiptData{
-		Date: "2026-01-05", Currency: "USD", CategorySuggestion: "Makanan",
+		Date: "2020-01-05", Currency: "USD", CategorySuggestion: "Makanan",
 		Confidence: "high", TotalAmount: 100, IsReceipt: true,
 	})
 
-	if got.Date != "2026-01-05" || got.Currency != "USD" || got.CategorySuggestion != "Makanan" {
-		t.Errorf("normalization overwrote provided values: %+v", got)
+	if got.Date != datetime.TodayString() {
+		t.Errorf("date = %q, want today's date %q", got.Date, datetime.TodayString())
+	}
+	if got.Currency != "USD" || got.CategorySuggestion != "Makanan" {
+		t.Errorf("normalization overwrote other values: %+v", got)
 	}
 	if !got.IsReceipt {
 		t.Error("a positive total must stay a receipt")

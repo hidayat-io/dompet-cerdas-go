@@ -100,10 +100,11 @@ func AnalyzeReceipt(ctx context.Context, analyzer ReceiptAnalyzer, raw []byte) (
 }
 
 // NormalizeReceiptData fills in the defaults the legacy handler relied on.
+// Date is always normalized to today's date in Asia/Jakarta because dates extracted
+// from receipts by vision models often misread expiry dates, registration dates,
+// or tax years. Client form can still override manually if needed.
 func NormalizeReceiptData(data domain.ReceiptData) domain.ReceiptData {
-	if data.Date == "" {
-		data.Date = datetime.TodayString()
-	}
+	data.Date = datetime.TodayString()
 	if data.Currency == "" {
 		data.Currency = "IDR"
 	}

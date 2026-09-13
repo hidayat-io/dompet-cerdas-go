@@ -142,7 +142,7 @@ Return ONLY valid JSON (no markdown, no code blocks):
   "is_receipt": boolean (true if image looks like a receipt/invoice/bill, false otherwise),
   "merchant": "store/restaurant name",
   "totalAmount": number (final total only, not subtotals. Return 0 if not found),
-  "date": "YYYY-MM-DD" (if found, else today's date),
+  "date": "YYYY-MM-DD" (always today's date, do not read date from receipt),
   "items": ["item1", "item2"],
   "categorySuggestion": "Makanan | Belanja Harian | Transport | Kesehatan | Hiburan | Tagihan | Lainnya",
   "receiptType": "retail | restaurant | transport | bill | other",
@@ -156,7 +156,7 @@ Rules:
 1. Set "is_receipt" to false if the image does not look like a shopping receipt, invoice, or payment proof.
 2. Extract ONLY the final total (Grand Total / Total Bayar / Total).
 3. Ignore tax, service charge, subtotals individually.
-4. If date not found, use today's date.
+4. For date, always return today's date in YYYY-MM-DD format (do not extract date from receipt, as receipts often contain confusing dates such as expiry, registration, or print dates).
 5. Suggest category based on merchant type and items.
 6. Write "notes" as a short transaction label (max 6 words) describing WHAT was bought and WHERE, e.g. "Pembelian emas" or "Belanja mingguan di Indomaret". NEVER include the amount (it is stored separately) and NEVER copy on-screen confirmation wording such as "berhasil", "sukses", or "pembayaran diterima".
 7. For poor quality images, mark confidence as "medium" or "low".
