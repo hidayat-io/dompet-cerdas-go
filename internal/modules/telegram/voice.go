@@ -7,9 +7,9 @@ import (
 	"strings"
 
 	"github.com/mthidayat/dompet-cerdas-go/internal/domain"
+	"github.com/mthidayat/dompet-cerdas-go/internal/modules/transaction"
 	"github.com/mthidayat/dompet-cerdas-go/internal/shared/antigravity"
 	"github.com/mthidayat/dompet-cerdas-go/internal/shared/gemini"
-	"github.com/mthidayat/dompet-cerdas-go/internal/modules/transaction"
 )
 
 // Limits on an incoming voice note, ported from handleVoiceLikeMessage

@@ -92,13 +92,12 @@ func (cm *CronManager) processDailyNoTransactionReminders(ctx context.Context) {
 	slog.Info("daily reminders finished", "sent", sent, "skipped", skipped, "hour", currentHour)
 }
 
-// hasTransactionToday reports whether the user recorded anything today in any of
-// their accounts.
+// hasTransactionToday reports whether any of the user's accounts has a qualifying
+// transaction today. Any member's entry counts in a shared account; private and
+// legacy accounts require an entry created by the user.
 //
 // Both the account-scoped paths and the legacy path are checked, because a user
-// migrated mid-day can have today's rows under either shape. The filter is on
-// createdByUserId, so in a shared account another member's entry does not
-// suppress this user's reminder.
+// migrated mid-day can have today's rows under either shape.
 func (cm *CronManager) hasTransactionToday(ctx context.Context, userID, today string) (bool, error) {
 	accounts, err := cm.accountService.ListUserAccounts(ctx, userID)
 	if err != nil {
@@ -112,9 +111,12 @@ func (cm *CronManager) hasTransactionToday(ctx context.Context, userID, today st
 	contexts = append(contexts, account.LegacyContext(userID))
 
 	for _, ac := range contexts {
-		snaps, err := cm.accountService.GetTransactionsCollection(ac).
-			Where("createdByUserId", "==", userID).
-			Where("date", "==", today).
+		query := cm.accountService.GetTransactionsCollection(ac).
+			Where("date", "==", today)
+		if !ac.IsShared() {
+			query = query.Where("createdByUserId", "==", userID)
+		}
+		snaps, err := query.
 			Limit(1).
 			Documents(ctx).GetAll()
 		if err != nil {

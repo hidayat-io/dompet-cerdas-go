@@ -6,8 +6,8 @@ Backend rewrite of [dompet_cerdas](https://github.com/hidayat-io/dompet-cerdas) 
 
 Backend rewrite in progress. Shared utilities, domain types, infrastructure, and
 the parsing/NLU layer are ported and covered by parity tests captured from the
-running legacy implementation. Business logic for the Telegram bot router,
-shared-account collaboration, AI analysis, and reminder jobs is not ported yet.
+running legacy implementation. Some migration areas remain incomplete; daily
+and routine-expense reminders are implemented and running in production.
 
 Endpoints whose logic is unported are routed and validate their input, then
 return `501 NOT_IMPLEMENTED` with the phase that will implement them. They never
@@ -33,7 +33,7 @@ return a fabricated success payload.
 | Telegram webhook idempotency | Ported |
 | Telegram bot router, commands, sessions | Not ported (phase 8) |
 | Web AI analysis prompts and synthesis | Not ported (phase 5) |
-| Reminder job bodies | Not ported (phase 9) |
+| Reminder job bodies | Ported; daily reminders count any member's entry in shared accounts (ADR-019) |
 
 ## Tech Stack
 
@@ -101,6 +101,26 @@ make test
 # Lint
 make lint
 ```
+
+## Daily Telegram reminders
+
+The hourly scheduler uses Asia/Jakarta time and each user's configured reminder
+hour. A daily reminder is skipped when any of the user's accounts has a
+qualifying transaction for today's `date`:
+
+- Shared account: one entry from any member is enough for every member of that
+  account, including entries without creator metadata.
+- Private or legacy account: the entry must have `createdByUserId` equal to the
+  recipient's user ID.
+
+All of the recipient's accounts are checked, not just the active/default account.
+The check uses the transaction's `date`, not its input time (`createdAt`), and
+only entries already saved when the reminder runs count. An entry dated
+yesterday does not suppress today's reminder. Accounts the user does not belong
+to do not count. A Firestore read error skips sending for that user.
+
+The behavior is recorded in [ADR-019](docs/DECISIONS.md#adr-019-reminder-harian-akun-bersama-cukup-satu-anggota-mencatat)
+and covered by `TestHasTransactionToday` using an in-memory Firestore RPC server.
 
 ## Project Layout
 

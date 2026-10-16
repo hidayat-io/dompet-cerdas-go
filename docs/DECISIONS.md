@@ -24,6 +24,7 @@ Dokumen ini mencatat keputusan arsitektur penting yang diambil selama proses men
 | [ADR-016](#adr-016-foto-struk-dengan-confidence-numerik--90-boleh-auto-save) | Foto struk dengan confidence numerik > 90 boleh auto-save | Accepted (diamandemen sebagian oleh ADR-018) | Struk yang terbaca jelas langsung tersimpan tanpa konfirmasi; teks bebas konfirmasi hanya bila kategori di bawah high; voice selalu konfirmasi. |
 | [ADR-017](#adr-017-lampiran-struk-disimpan-privat-tanpa-url-publik) | Lampiran struk disimpan privat tanpa URL publik | Accepted | Foto struk dari Telegram tersimpan sebagai lampiran transaksi; objek privat, URL di-resolve web app dari path. |
 | [ADR-018](#adr-018-kategori-classifier-high-dipercaya-untuk-auto-save-teks-voice-selalu-konfirmasi) | Kategori classifier "high" dipercaya untuk auto-save teks; voice selalu konfirmasi | Accepted | Pesan teks bernominal deterministik langsung tersimpan walau kategori dipilih AI (confidence high); voice note tetap wajib konfirmasi. |
+| [ADR-019](#adr-019-reminder-harian-akun-bersama-cukup-satu-anggota-mencatat) | Reminder harian akun bersama cukup satu anggota mencatat | Accepted | Transaksi hari ini dari anggota mana pun menghentikan reminder harian semua anggota akun tersebut. |
 
 ---
 
@@ -487,6 +488,41 @@ Jalur voice lebih berisiko: transkripsi audio adalah lapisan kedua tempat makna 
 - **Kelebihan**: Pesan teks bernominal jelas langsung tersimpan tanpa konfirmasi; konfirmasi hanya muncul bila kategori benar-benar tidak pasti (medium/low/fallback) atau item lebih dari satu.
 - **Kekurangan**: Confidence "high" adalah self-reported classifier dan tidak terkalibrasi sempurna; kategori keliru bisa tersimpan senyap. Mitigasi: nominal tetap deterministik, kategori dapat diedit di web app, dan log audit memuat `categoryViaClassifier`.
 - **Persyaratan Validasi**: `TestCategoryTrust_Record`, `TestShouldAutoSaveDraft_VoiceNeverAutoSaves`, dan `TestAutoSaveGate` mengunci semantik baru gerbang.
+
+---
+
+## ADR-019: Reminder harian akun bersama cukup satu anggota mencatat
+
+### Status
+Accepted — 16 Oktober 2026, berdasarkan permintaan pengguna.
+
+### Konteks
+Reminder sebelumnya memfilter `createdByUserId` untuk semua jenis akun. Akibatnya,
+anggota akun bersama tetap mendapat pesan belum input walaupun anggota lain sudah
+mencatat transaksi hari itu. Pengguna menghendaki aktivitas pencatatan di akun
+bersama cukup dilakukan oleh satu anggota.
+
+### Keputusan
+1. Untuk akun bersama, cari transaksi dengan `date` hari ini tanpa filter pembuat.
+   Satu transaksi cukup untuk melewati reminder setiap anggota yang terhubung
+   dengan akun tersebut. Dokumen tanpa metadata pembuat juga dihitung.
+2. Akun pribadi dan legacy tetap membutuhkan `createdByUserId` milik penerima.
+   Seluruh akun penerima diperiksa; akun aktif/default Telegram bukan pembatas.
+3. Hari mengikuti Asia/Jakarta dan field `date`, bukan `createdAt`. Transaksi
+   bertanggal kemarin atau yang baru disimpan setelah reminder berjalan tidak
+   memenuhi pengecekan hari ini pada waktu pengiriman.
+4. Kegagalan membaca Firestore tetap melewati pengiriman untuk pengguna terkait.
+   Jadwal dan pengaturan reminder tiap pengguna tetap berlaku.
+
+### Konsekuensi
+- Anggota tidak lagi mendapat reminder harian setelah akun bersamanya memiliki
+  transaksi hari itu, walaupun akun lain miliknya masih kosong.
+- Tidak memerlukan migrasi data, perubahan frontend, atau indeks komposit baru.
+- Ini perubahan perilaku yang disengaja dari backend legacy. Pengingat tagihan
+  rutin menggunakan alur tersendiri.
+- Validasi: `TestHasTransactionToday` menjalankan klien Firestore terhadap server
+  RPC dalam memori untuk menguji kedua anggota, transaksi tanpa pembuat, tanggal
+  kemarin, akun bersama lain, serta akun pribadi dan legacy.
 
 ---
 

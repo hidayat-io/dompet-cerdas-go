@@ -190,8 +190,63 @@ Setelah deploy, jalankan verifikasi berikut:
 1. **Health Check Endpoint**:
    ```bash
    curl https://api.dompas.indoomega.my.id/api/v1/health
-   # Respons diharapkan: {"success":true,"message":"Server is healthy", ...}
+   # Respons diharapkan: success=true, data.status="healthy", env="production"
    ```
 2. **Uji Coba Bot Telegram**:
    - Kirim chat `/start` ke `@dompas_bot` di Telegram. Bot akan membalas instan (<1 detik).
    - Kirim foto struk belanja untuk menguji Gemini Vision OCR.
+
+### Finishing perubahan dan pembaruan binary
+
+Untuk perubahan kode pada server yang sudah terpasang, selesaikan langkah berikut:
+
+1. Perbarui dokumentasi perilaku dan tes regresi. Jalankan `make verify`
+   (vet, format, build, seluruh tes, dan race detector), lalu `git diff --check`.
+2. Review diff dan commit kode beserta dokumentasinya. Bangun binary Linux dari
+   commit tersebut dengan versi yang bisa dibaca melalui health endpoint:
+
+   ```bash
+   RELEASE_REV="$(git rev-parse --short=12 HEAD)"
+   GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build \
+     -ldflags="-w -s -X github.com/mthidayat/dompet-cerdas-go/internal/modules/health.version=${RELEASE_REV}" \
+     -o bin/dompet-cerdas-go ./cmd/api
+   shasum -a 256 bin/dompet-cerdas-go
+   scp bin/dompet-cerdas-go "gcp-prau:/home/mthidayat/dompet-cerdas-backend/dompet-cerdas-go.next-${RELEASE_REV}"
+   ```
+
+3. Di server, cocokkan SHA-256 file unggahan dengan binary lokal. Simpan salinan
+   binary lama dengan suffix `.bak-<waktu>-<revisi>`, beri izin executable pada
+   unggahan, lalu gunakan `mv` untuk mengganti binary aktif secara atomik.
+   Jangan menimpa file executable yang sedang dijalankan dengan `scp` langsung.
+   Untuk perubahan binary saja, konfigurasi `.env`, kredensial Firebase, dan
+   service systemd yang sudah berjalan cukup dipertahankan.
+4. Jalankan `sudo systemctl restart dompet-cerdas`. Periksa status `active`, PID
+   baru, dan log startup sejak restart. Cocokkan SHA-256 `/proc/<PID>/exe` dengan
+   file unggahan agar proses yang berjalan terbukti memakai binary baru.
+5. Periksa health endpoint lokal dan HTTPS publik. Keduanya harus mengembalikan
+   `success=true`, `data.status="healthy"`, serta `data.version` sesuai commit.
+   Untuk perubahan reminder, verifikasi query transaksi secara read-only dan
+   gunakan tes regresi untuk kasus pengiriman; menjalankan cron manual dapat
+   mengirim pesan nyata ke pengguna.
+6. Push commit ke remote dan pastikan `git status --short` kosong serta hash
+   branch remote sama dengan commit lokal. Catat revisi, lokasi backup, dan hasil
+   verifikasi produksi pada laporan penyelesaian.
+
+`deploy/deploy.sh` tetap tersedia untuk unggahan binary beserta konfigurasi.
+Script itu belum melakukan restart; restart dan verifikasi di atas tetap perlu
+dijalankan setelah unggahan.
+
+Jika verifikasi gagal, salin backup ke file staging, beri izin executable, lalu
+ganti binary secara atomik dan restart service. Ulangi pemeriksaan status, hash
+proses, health endpoint, dan log untuk memastikan rollback berjalan.
+
+### Aturan reminder harian (ADR-019, 16 Oktober 2026)
+
+- Scheduler berjalan setiap jam WIB dan memakai jam pengingat masing-masing user.
+- Satu transaksi dengan `date` hari ini di akun bersama melewati reminder setiap
+  anggota akun tersebut, siapa pun pembuatnya. Semua akun milik penerima diperiksa.
+- Akun pribadi dan legacy tetap membutuhkan transaksi milik penerima sendiri.
+- Input bertanggal kemarin tidak dihitung untuk hari ini. Input yang baru masuk
+  setelah jam reminder tidak membatalkan pesan yang sudah dikirim.
+- Perubahan ini tidak memerlukan migrasi Firestore, perubahan frontend, atau
+  indeks komposit baru. Pengingat tagihan rutin menggunakan alur tersendiri.

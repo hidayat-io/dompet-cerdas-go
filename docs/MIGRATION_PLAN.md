@@ -12,7 +12,8 @@ Backend Go dirancang dengan kerangka kerja Gin Gonic, terstruktur secara modular
 
 ### Status Saat Ini
 
-Diperbarui: 30 Juli 2026.
+Snapshot awal: 30 Juli 2026. Status reminder diperbarui 16 Oktober 2026 (ADR-019);
+status fase lain di tabel berikut belum diaudit ulang.
 
 | Fase | Status | Catatan |
 | :--- | :--- | :--- |
@@ -24,7 +25,7 @@ Diperbarui: 30 Juli 2026.
 | 6. NLU & Transaction Parsing | Selesai | Parser, guard, auto-save gate, intent classifier, semua terverifikasi fixture |
 | 7. Query & Response Formatting | Sebagian | Query layer, sort, cap 30, escaping selesai. Sebagian template pesan belum |
 | 8. Telegram Bot | Sebagian | Webhook + idempotency selesai. Router pesan, command, callback, session belum |
-| 9. Reminders & Cron | Sebagian | Scheduler + leader lock selesai. Isi kedua job belum |
+| 9. Reminders & Cron | Sebagian | Scheduler, leader lock, kedua job, dan tes regresi reminder akun bersama sudah ada; tes bentrokan leader lock belum |
 | 10. Deployment & Cutover | Belum | Dockerfile & compose siap, cutover belum dijalankan |
 
 Endpoint yang logikanya belum diport sudah terdaftar dan memvalidasi input, lalu mengembalikan `501 NOT_IMPLEMENTED` beserta fase yang akan mengerjakannya. Tidak ada endpoint yang mengembalikan payload sukses palsu.
@@ -279,11 +280,12 @@ Lokasi fixture adalah `testdata/parity/` (konvensi Go: direktori bernama `testda
 | :--- | :--- | :--- | :--- | :--- |
 | 9.1 | `internal/modules/reminder/lock.go` | Mekanisme lock terdistribusi berbasis Firestore. Sebelum cron berjalan, Go mencoba menulis dokumen lock `cron_locks/hourly_reminder` berisi metadata `lockedBy` (pod/instance ID) dan `lockedAt`. Lock valid selama maksimal 10 menit. | Baru (Opsional di Node, Wajib untuk Dual-Running Go) | Dua backend (Go dan Node.js lama) mengeksekusi reminder di jam yang sama sehingga notifikasi terkirim ganda ke user. |
 | 9.2 | `internal/modules/reminder/routine.go` | Implementasi `processRoutineExpenseReminders()` yang memindai koleksi grup `routine_expenses` dengan filter `reminderEnabled == true`. Mencocokkan tipe pengingat (`AWAL_BULAN`, `AKHIR_BULAN`, `CUSTOM` dengan fallback tanggal 30 jika bulan pendek memiliki tanggal 31) dan mencocokkan jam Jakarta saat ini (`HH:00`). | `functions/src/services/reminderService.ts` | Reminder tidak terkirim di hari terakhir bulan pendek karena logika pencocokan tanggal 31 tidak memiliki fallback. |
-| 9.3 | `internal/modules/reminder/daily.go` | Implementasi `processDailyNoTransactionReminders()`. Mengambil seluruh data `telegram_link` secara in-memory (collectionGroup query tanpa index composite) lalu memfilter user aktif. Memeriksa apakah user sudah mencatat transaksi hari ini untuk memicu alarm pengingat. | `functions/src/services/reminderService.ts` | Performansi menurun tajam (O(N) data scan) seiring bertambahnya jumlah user yang menghubungkan akun Telegram. |
+| 9.3 | `internal/modules/reminder/daily.go` | Implementasi `processDailyNoTransactionReminders()`. Mengambil seluruh data `telegram_link` secara in-memory lalu memfilter user aktif dan jam pengingat. Pada akun bersama, satu transaksi hari ini dari anggota mana pun melewati reminder seluruh anggota; akun pribadi/legacy tetap per pembuat. Hari memakai `date` Asia/Jakarta, bukan `createdAt` (ADR-019). | `functions/src/services/reminderService.ts`, diamandemen ADR-019 | Performansi menurun tajam (O(N) data scan) seiring bertambahnya jumlah user yang menghubungkan akun Telegram. |
 
 * **Definition of Done**:
   * Pemicu lock berhasil diuji di `lock_test.go` dengan menyimulasikan bentrokan dua instansi scheduler.
   * Tes unit `routine_test.go` memastikan penanganan tanggal 31 di bulan Februari/April bekerja tepat sasaran (reminder terkirim di hari terakhir bulan berjalan).
+  * `daily_test.go` memastikan transaksi anggota lain di akun bersama menghentikan reminder kedua anggota, sedangkan tanggal kemarin, akun bersama lain, dan pembuat lain pada akun pribadi/legacy tidak dihitung.
   * Cron scheduler terintegrasi di skeleton runtime `cmd/api/main.go`.
 * **Estimasi Effort**: 3 hari kerja.
 
