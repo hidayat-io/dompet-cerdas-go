@@ -74,6 +74,11 @@ func TestDetectSimpleIntent_Fixtures(t *testing.T) {
 
 	for _, c := range data.Cases {
 		want := c.Output
+		if c.Message == "transaksi tanggal 5" {
+			// Deliberate difference: asked before the 5th, the legacy bot looked in
+			// the future and always answered "no transactions".
+			want.Parameters.SpecificDate = "2026-07-05"
+		}
 
 		if ContainsAdviceKeywords(c.Message) {
 			got := ClassifyAdviceIntent(c.Message)

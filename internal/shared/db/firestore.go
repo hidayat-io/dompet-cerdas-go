@@ -5,12 +5,14 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"cloud.google.com/go/firestore"
 	firebase "firebase.google.com/go/v4"
 	"firebase.google.com/go/v4/auth"
 	fbstorage "firebase.google.com/go/v4/storage"
+	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 )
 
@@ -61,19 +63,10 @@ func (fb *Firebase) Storage(ctx context.Context) (*fbstorage.Client, error) {
 	return client, nil
 }
 
-// Ping performs a cheap Firestore operation to verify connectivity.
-// It lists a single document from the root to confirm the connection is alive.
-// Respects context timeouts/cancellation.
+// Ping reads the root collection list to verify that Firestore is reachable.
 func (fb *Firebase) Ping(ctx context.Context) error {
-	// RunAggregationQuery with Count(0) is the cheapest possible Firestore call:
-	// it reads zero documents and still validates the connection + auth.
-	iter := fb.Firestore.Collections(ctx)
-	_, err := iter.Next()
-	if err != nil {
-		// iterator.Done is expected for empty projects — that's still a successful ping.
-		// Only return error for actual connectivity/auth failures.
-		// iterator.Done comes from google.golang.org/api/iterator
-		return nil //nolint:nilerr // iterator.Done means Firestore is reachable
+	if _, err := fb.Firestore.Collections(ctx).Next(); err != nil && !errors.Is(err, iterator.Done) {
+		return err
 	}
 	return nil
 }

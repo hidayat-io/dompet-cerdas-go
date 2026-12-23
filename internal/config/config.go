@@ -27,6 +27,10 @@ type Config struct {
 	// TelegramWebhookSecret is used to verify inbound Telegram webhook requests.
 	TelegramWebhookSecret string
 
+	// WebAppURL is the public address of the web app, used for the link the bot
+	// sends on /start. Default: "https://dompas.indoomega.my.id".
+	WebAppURL string
+
 	// GeminiAPIKey is the API key for Google Gemini.
 	GeminiAPIKey string
 
@@ -74,6 +78,7 @@ func Load() (*Config, error) {
 		FirebaseStorageBucket: os.Getenv("FIREBASE_STORAGE_BUCKET"),
 		TelegramBotToken:      os.Getenv("TELEGRAM_BOT_TOKEN"),
 		TelegramWebhookSecret: os.Getenv("TELEGRAM_WEBHOOK_SECRET"),
+		WebAppURL:             getEnvOr("WEB_APP_URL", "https://dompas.indoomega.my.id"),
 		GeminiAPIKey:          os.Getenv("GEMINI_API_KEY"),
 		AntigravityBaseURL:    getEnvOr("ANTIGRAVITY_BASE_URL", "http://127.0.0.1:3000/v1"),
 		AntigravityAPIKey:     os.Getenv("ANTIGRAVITY_API_KEY"),

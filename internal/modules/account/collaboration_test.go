@@ -18,9 +18,12 @@ func TestNormalizeInviteCode(t *testing.T) {
 	}
 }
 
-func TestBuildMember(t *testing.T) {
-	m := buildMember("u1", "OWNER", "a@b.c", "Name", "2026-01-01T00:00:00Z")
-	if m.UserID != "u1" || m.Role != "OWNER" || m.Email != "a@b.c" {
+func TestMemberData(t *testing.T) {
+	m := memberData("u1", "OWNER", "a@b.c", "Name", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z")
+	if m["userId"] != "u1" || m["role"] != "OWNER" || m["email"] != "a@b.c" || m["joinedAt"] != "2026-01-01T00:00:00Z" {
 		t.Fatalf("unexpected member: %+v", m)
+	}
+	if _, ok := m["id"]; ok {
+		t.Error("an empty id field would hide the document id from the web app")
 	}
 }

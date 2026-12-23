@@ -18,14 +18,11 @@ type CategoryBreakdown struct {
 
 // SumByType totals the transactions of one type.
 //
-// Rows whose category could not be resolved are skipped. getTotalExpenses and
-// getTotalIncome (queryService.ts:180-189, 222-231) sum only transactions whose
-// categoryId is in the expense/income category set, so a transaction pointing at
-// a deleted category contributes to neither total. The detail listing still
-// shows such a row as an "Other" expense, which is why the two disagree.
+// A transaction whose category was deleted counts as an expense, as it does in
+// the web app and in the detail listing, so every total agrees.
 func SumByType(details []Detail, txType domain.TransactionType) (total int64, count int) {
 	for _, d := range details {
-		if !d.CategoryResolved || d.Type != txType {
+		if d.Type != txType {
 			continue
 		}
 		total += d.Amount
@@ -35,13 +32,10 @@ func SumByType(details []Detail, txType domain.TransactionType) (total int64, co
 }
 
 // NetBalance is income minus expenses, mirroring getBalance (queryService.ts:277-286).
-// A row with an unresolved category matches neither branch there and is ignored here too.
+// A transaction whose category was deleted counts as an expense.
 func NetBalance(details []Detail) int64 {
 	var balance int64
 	for _, d := range details {
-		if !d.CategoryResolved {
-			continue
-		}
 		switch d.Type {
 		case domain.TransactionTypeIncome:
 			balance += d.Amount
@@ -75,7 +69,7 @@ func BuildCategoryBreakdown(details []Detail) []CategoryBreakdown {
 	var totalAmount int64
 
 	for _, d := range details {
-		if !d.CategoryResolved || d.Type != domain.TransactionTypeExpense {
+		if d.Type != domain.TransactionTypeExpense {
 			continue
 		}
 

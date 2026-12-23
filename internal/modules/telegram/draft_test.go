@@ -48,8 +48,8 @@ func TestBuildDraftKeyboard_MultiItemPairsRemoveButtons(t *testing.T) {
 	if len(rows[1]) != 2 || len(rows[2]) != 1 {
 		t.Errorf("remove rows = %d,%d, want 2,1", len(rows[1]), len(rows[2]))
 	}
-	if rows[2][0]["callback_data"] != "mtr_abcd1234_2" {
-		t.Errorf("last remove data = %q, want mtr_abcd1234_2", rows[2][0]["callback_data"])
+	if rows[2][0]["callback_data"] != "mtr_abcd1234_2_3" {
+		t.Errorf("last remove data = %q, want mtr_abcd1234_2_3", rows[2][0]["callback_data"])
 	}
 }
 

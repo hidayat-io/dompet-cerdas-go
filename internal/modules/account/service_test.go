@@ -77,7 +77,7 @@ func TestCacheKey(t *testing.T) {
 	}{
 		{name: "legacy", ctx: &Context{UserID: "u1", UsesLegacyPaths: true}, want: "u1:legacy"},
 		{name: "private", ctx: &Context{UserID: "u1", AccountID: "a1"}, want: "u1:a1"},
-		{name: "shared", ctx: &Context{UserID: "u1", AccountID: "a1", SharedAccountID: "s1"}, want: "u1:a1"},
+		{name: "shared", ctx: &Context{UserID: "u1", AccountID: "a1", SharedAccountID: "s1"}, want: "shared:s1"},
 	}
 
 	for _, tt := range tests {

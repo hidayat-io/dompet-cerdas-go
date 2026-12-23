@@ -1,11 +1,13 @@
 package telegram
 
 import (
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/mthidayat/dompet-cerdas-go/internal/modules/transaction"
 	"github.com/mthidayat/dompet-cerdas-go/internal/shared/datetime"
 )
 
@@ -15,7 +17,7 @@ var (
 	DetailQueryPattern      = regexp.MustCompile(`(?i)detail|rincian|apa\s+aja|apa\s+saja|list|tampilkan|lihat|show|tunjukkan`)
 	RankingQueryPattern     = regexp.MustCompile(`(?i)\b(top|last|latest|terakhir|tertinggi|terbesar|terbanyak|highest|biggest|largest)\b`)
 	LimitQueryPattern       = regexp.MustCompile(`(?i)\b(top|last|latest)\s+\d+\b|(?:^|\s)\d+\s+(?:trans(?:aksi)?s?|transs|transaski|transsaksi|tranaksi|transactions?|txs?|item|data|pengeluaran)\b`)
-	BalancePattern          = regexp.MustCompile(`(?i)^(berapa\s+)?(saldo|balance|sisa\s+uang)(\s+(sekarang|saya|kamu|aku|gw))?(\s+berapa)?$`)
+	BalancePattern          = regexp.MustCompile(`(?i)^((cek|check|lihat|info|tampilkan|tolong|berapa|gimana)\s+)*(saldo|balance|sisa\s+uang)(ku|\s+(sekarang|saya|kamu|aku|gw|gue))*(\s+berapa)?$`)
 )
 
 // Supporting patterns, all precompiled at package level.
@@ -31,9 +33,6 @@ var (
 	thisMonthPattern      = regexp.MustCompile(`(?i)bulan\s+ini|bln\s+ini|bulan\s+ni|this\s+month|thins\s+month`)
 	savingsStrategyIntent = regexp.MustCompile(`(?i)tips|strategi|saran.*hemat|cara.*hemat|biar.*hemat|agar.*hemat`)
 	expenseAnalysisIntent = regexp.MustCompile(`(?i)kurangi|potong|cut|bisa.*turun|bisa.*hemat|tanpa suffering|suffering`)
-
-	dateMonthPattern = regexp.MustCompile(`(?i)\b(\d{1,2})\s+(jan|januari|feb|februari|mar|maret|apr|april|mei|jun|juni|jul|juli|agt|agustus|sep|september|okt|oktober|nov|november|des|desember)\b`)
-	tglPattern       = regexp.MustCompile(`(?i)\b(?:tgl|tanggal)\s+(\d{1,2})\b`)
 
 	balanceMentionPattern = regexp.MustCompile(`(?i)saldo|balance|sisa\s+uang`)
 
@@ -55,8 +54,21 @@ var (
 	todayPattern     = regexp.MustCompile(`(?i)hari\s+ini|today`)
 	yesterdayPattern = regexp.MustCompile(`(?i)kemarin|yesterday`)
 	thisWeekPattern  = regexp.MustCompile(`(?i)minggu\s+ini|this\s+week`)
-	lastMonthPattern = regexp.MustCompile(`(?i)bulan\s+lalu|last\s+month`)
-	nDaysAgoPattern  = regexp.MustCompile(`(?i)\d+\s+hari\s+ter[a-z]+`)
+	lastMonthPattern = regexp.MustCompile(`(?i)(?:bulan|bln)\s+(?:lalu|kemarin|kemaren)|last\s+month`)
+
+	previousWeekPattern       = regexp.MustCompile(`(?i)(?:minggu|pekan)\s+(?:lalu|kemarin|kemaren)|last\s+week`)
+	dayBeforeYesterdayPattern = regexp.MustCompile(`(?i)kemarin\s+(?:lusa|dulu)`)
+	thisYearPattern           = regexp.MustCompile(`(?i)tahun\s+ini|this\s+year`)
+	lastYearPattern           = regexp.MustCompile(`(?i)tahun\s+(?:lalu|kemarin|kemaren)|last\s+year`)
+	lastDaysPattern           = regexp.MustCompile(`(?i)\b(\d{1,3})\s+hari\s+ter[a-z]+`)
+	daysAgoPattern            = regexp.MustCompile(`(?i)\b(\d{1,3})\s+hari\s+(?:yang\s+|yg\s+)?lalu`)
+	namedYearPattern          = regexp.MustCompile(`(?i)\btahun\s+(20\d{2})\b`)
+	namedMonthPattern         = regexp.MustCompile(`(?i)\b(januari|jan|februari|feb|maret|mar|april|apr|mei|juni|jun|juli|jul|agustus|agu|agt|september|sep|oktober|okt|november|nov|desember|des)(?:\s+(20\d{2}))?\b`)
+	monthNumbers              = map[string]int{
+		"januari": 1, "jan": 1, "februari": 2, "feb": 2, "maret": 3, "mar": 3, "april": 4, "apr": 4,
+		"mei": 5, "juni": 6, "jun": 6, "juli": 7, "jul": 7, "agustus": 8, "agu": 8, "agt": 8,
+		"september": 9, "sep": 9, "oktober": 10, "okt": 10, "november": 11, "nov": 11, "desember": 12, "des": 12,
+	}
 
 	incomeTypePattern  = regexp.MustCompile(`(?i)\bpemasukan|income\b`)
 	expenseTypePattern = regexp.MustCompile(`(?i)\bpengeluaran|expense|expenses\b`)
@@ -111,6 +123,9 @@ const (
 	// "10 transaksi terakhir" searches history instead of the current month
 	// (bot/index.ts:1342-1344).
 	TimeRangeAllTime = "all_time"
+	// TimeRangePreviousWeek is Monday to Sunday; TimeRangeLastWeek is the
+	// inherited name for the last 7 days.
+	TimeRangePreviousWeek = "previous_week"
 )
 
 // IntentParameters carries the extracted query parameters for an intent.
@@ -243,14 +258,37 @@ func ClassifyAdviceIntent(message string) *ParsedIntent {
 	}
 }
 
-// resolveTimeRange maps time phrases to a range identifier. When includeNDaysAgo
-// is set, "N hari terakhir" maps to last_week, matching the legacy behavior
-// where that phrase means "the last 7 days including today".
-func resolveTimeRange(lower string, includeNDaysAgo bool) string {
-	if includeNDaysAgo && nDaysAgoPattern.MatchString(lower) {
-		return TimeRangeLastWeek
+// resolveTimeRange maps a time phrase to a range spec understood by
+// datetime.ResolveRange, or "" when the message names no period.
+func resolveTimeRange(lower string, ref time.Time) string {
+	if day := transaction.CalendarDate(lower, ref); day != "" {
+		return "date:" + day
 	}
+	if m := lastDaysPattern.FindStringSubmatch(lower); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		if n == 7 {
+			return TimeRangeLastWeek
+		}
+		if n > 0 {
+			return "last_days:" + strconv.Itoa(n)
+		}
+	}
+	if m := daysAgoPattern.FindStringSubmatch(lower); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		return "days_ago:" + strconv.Itoa(n)
+	}
+
 	switch {
+	case dayBeforeYesterdayPattern.MatchString(lower):
+		return "days_ago:2"
+	case previousWeekPattern.MatchString(lower):
+		return TimeRangePreviousWeek
+	case lastMonthPattern.MatchString(lower):
+		return TimeRangeLastMonth
+	case lastYearPattern.MatchString(lower):
+		return "custom_year:" + strconv.Itoa(ref.Year()-1)
+	case thisYearPattern.MatchString(lower):
+		return "custom_year:" + strconv.Itoa(ref.Year())
 	case todayPattern.MatchString(lower):
 		return TimeRangeToday
 	case yesterdayPattern.MatchString(lower):
@@ -259,8 +297,19 @@ func resolveTimeRange(lower string, includeNDaysAgo bool) string {
 		return TimeRangeThisWeek
 	case isThisMonthPhrase(lower):
 		return TimeRangeThisMonth
-	case lastMonthPattern.MatchString(lower):
-		return TimeRangeLastMonth
+	}
+
+	if m := namedMonthPattern.FindStringSubmatch(lower); m != nil {
+		month, year := monthNumbers[m[1]], ref.Year()
+		if m[2] != "" {
+			year, _ = strconv.Atoi(m[2])
+		} else if month > int(ref.Month()) {
+			year-- // "pengeluaran desember" asked in January means last December
+		}
+		return fmt.Sprintf("custom_month:%d-%02d", year, month)
+	}
+	if m := namedYearPattern.FindStringSubmatch(lower); m != nil {
+		return "custom_year:" + m[1]
 	}
 	return ""
 }
@@ -288,48 +337,15 @@ func DetectSimpleIntent(message string) *ParsedIntent {
 }
 
 func detectSimpleIntentAt(message string, ref time.Time) *ParsedIntent {
-	lower := strings.TrimSpace(strings.ToLower(message))
+	lower := strings.TrimRight(strings.TrimSpace(strings.ToLower(message)), "?!. ")
 	ref = ref.In(datetime.Location())
-
-	monthMap := map[string]string{
-		"jan": "01", "januari": "01",
-		"feb": "02", "februari": "02",
-		"mar": "03", "maret": "03",
-		"apr": "04", "april": "04",
-		"mei": "05",
-		"jun": "06", "juni": "06",
-		"jul": "07", "juli": "07",
-		"agt": "08", "agustus": "08",
-		"sep": "09", "september": "09",
-		"okt": "10", "oktober": "10",
-		"nov": "11", "november": "11",
-		"des": "12", "desember": "12",
-	}
-
-	var specificDate string
-	if m := dateMonthPattern.FindStringSubmatch(lower); len(m) > 0 {
-		day := m[1]
-		if len(day) == 1 {
-			day = "0" + day
-		}
-		specificDate = strconv.Itoa(ref.Year()) + "-" + monthMap[strings.ToLower(m[2])] + "-" + day
-	}
-	if specificDate == "" {
-		if m := tglPattern.FindStringSubmatch(lower); len(m) > 0 {
-			day := m[1]
-			if len(day) == 1 {
-				day = "0" + day
-			}
-			specificDate = ref.Format("2006-01") + "-" + day
-		}
-	}
 
 	if BalancePattern.MatchString(lower) {
 		return &ParsedIntent{Intent: IntentQueryBalance, Confidence: "high"}
 	}
 
 	if balanceMentionPattern.MatchString(lower) {
-		if tr := resolveTimeRange(lower, false); tr != "" {
+		if tr := resolveTimeRange(lower, ref); tr != "" {
 			return &ParsedIntent{
 				Intent:     IntentQueryBalance,
 				Confidence: "high",
@@ -346,7 +362,7 @@ func detectSimpleIntentAt(message string, ref time.Time) *ParsedIntent {
 
 	for _, p := range breakdownPatterns {
 		if p.MatchString(lower) {
-			tr := resolveTimeRange(lower, false)
+			tr := resolveTimeRange(lower, ref)
 			if tr == "" {
 				tr = TimeRangeThisMonth
 			}
@@ -359,7 +375,7 @@ func detectSimpleIntentAt(message string, ref time.Time) *ParsedIntent {
 	}
 
 	if TransactionQueryPattern.MatchString(lower) || DetailQueryPattern.MatchString(lower) {
-		timeRange := resolveTimeRange(lower, true)
+		timeRange := resolveTimeRange(lower, ref)
 
 		var typeFilter string
 		if incomeTypePattern.MatchString(lower) {
@@ -377,6 +393,8 @@ func detectSimpleIntentAt(message string, ref time.Time) *ParsedIntent {
 		}
 
 		limit, sortBy := extractLimitAndSort(lower, highestTxPattern, recentTxPattern)
+
+		specificDate := transaction.CalendarDate(lower, ref)
 
 		// The legacy expression is:
 		//   time_range: specific_date ? undefined : (limit ? time_range : (time_range || 'this_week'))
@@ -420,7 +438,7 @@ func detectSimpleIntentAt(message string, ref time.Time) *ParsedIntent {
 			Intent:     IntentQueryDetails,
 			Confidence: "high",
 			Parameters: IntentParameters{
-				TimeRange:  resolveTimeRange(lower, true),
+				TimeRange:  resolveTimeRange(lower, ref),
 				TypeFilter: typeFilter,
 				Limit:      limit,
 				SortBy:     sortBy,
@@ -429,8 +447,8 @@ func detectSimpleIntentAt(message string, ref time.Time) *ParsedIntent {
 	}
 
 	if expenseWordPattern.MatchString(lower) {
-		if queryIndicator.MatchString(lower) || timeIndicator.MatchString(lower) {
-			tr := resolveTimeRange(lower, true)
+		if queryIndicator.MatchString(lower) || timeIndicator.MatchString(lower) || resolveTimeRange(lower, ref) != "" {
+			tr := resolveTimeRange(lower, ref)
 			if tr == "" {
 				tr = TimeRangeThisMonth
 			}
@@ -443,8 +461,8 @@ func detectSimpleIntentAt(message string, ref time.Time) *ParsedIntent {
 	}
 
 	if incomeWordPattern.MatchString(lower) {
-		if queryIndicator.MatchString(lower) || timeIndicator.MatchString(lower) {
-			tr := resolveTimeRange(lower, false)
+		if queryIndicator.MatchString(lower) || timeIndicator.MatchString(lower) || resolveTimeRange(lower, ref) != "" {
+			tr := resolveTimeRange(lower, ref)
 			if tr == "" {
 				tr = TimeRangeThisMonth
 			}
@@ -456,7 +474,30 @@ func detectSimpleIntentAt(message string, ref time.Time) *ParsedIntent {
 		}
 	}
 
+	// Any other mention of the balance ("saldo dompet aku dong") still means it.
+	if balanceMentionPattern.MatchString(lower) {
+		return &ParsedIntent{Intent: IntentQueryBalance, Confidence: "high"}
+	}
 	return nil
+}
+
+// weakAdviceKeywords also occur in ordinary messages ("potong rambut").
+var weakAdviceKeywords = regexp.MustCompile(`(?i)potong|cut|kurangi|saving`)
+var adviceContext = regexp.MustCompile(`(?i)\b(?:apa|mana|bisa|biar|pengeluaran|boros|keuangan\w*)\b`)
+
+// classifyMessage decides what a non-transaction message asks for, or nil.
+func classifyMessage(message string, ref time.Time) *ParsedIntent {
+	simple := detectSimpleIntentAt(message, ref)
+	if simple != nil && simple.Intent == IntentQueryBalance {
+		return simple
+	}
+	if ContainsAdviceKeywords(weakAdviceKeywords.ReplaceAllString(message, "")) {
+		return ClassifyAdviceIntent(message)
+	}
+	if simple == nil && ContainsAdviceKeywords(message) && adviceContext.MatchString(message) {
+		return ClassifyAdviceIntent(message)
+	}
+	return simple
 }
 
 // knownCategoryPatterns maps direct category-name mentions to canonical names,

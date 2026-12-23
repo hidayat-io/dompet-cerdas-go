@@ -22,10 +22,10 @@ import (
 	"github.com/mthidayat/dompet-cerdas-go/internal/modules/telegram"
 	"github.com/mthidayat/dompet-cerdas-go/internal/modules/telegram/botapi"
 	"github.com/mthidayat/dompet-cerdas-go/internal/modules/transaction"
+	"github.com/mthidayat/dompet-cerdas-go/internal/shared/aifallback"
 	"github.com/mthidayat/dompet-cerdas-go/internal/shared/antigravity"
 	"github.com/mthidayat/dompet-cerdas-go/internal/shared/db"
 	"github.com/mthidayat/dompet-cerdas-go/internal/shared/gemini"
-	"github.com/mthidayat/dompet-cerdas-go/internal/shared/ratelimit"
 	"github.com/mthidayat/dompet-cerdas-go/internal/shared/storage"
 )
 
@@ -59,11 +59,7 @@ func main() {
 	}
 	defer firebaseApp.Close()
 
-	// 4. Initialize Core Utilities
-	rateLimiter := ratelimit.NewMemoryLimiter()
-	defer rateLimiter.Stop()
-
-	// 5. Initialize Services & Handlers
+	// 4. Initialize Services & Handlers
 	accountService := account.NewService(firebaseApp.Firestore)
 	accountRepository := account.NewRepository(firebaseApp.Firestore, accountService)
 	accountHandler := account.NewHandler(accountService, accountRepository)
@@ -75,34 +71,38 @@ func main() {
 	// rather than refusing to record transactions.
 	// Antigravity (Google One OAuth via daily-cloudcode-pa) is preferred over
 	// direct Gemini API because it uses the Google One quota (no spending cap).
+	// Gemini takes over per request when Antigravity fails.
+	var models aifallback.Chain
+	if cfg.AntigravityAPIKey != "" {
+		if client, err := antigravity.NewClient(cfg.AntigravityBaseURL, cfg.AntigravityAPIKey, cfg.AntigravityModel); err != nil {
+			slog.Warn("Antigravity unavailable", "error", err)
+		} else {
+			slog.Info("Antigravity enabled", "baseURL", cfg.AntigravityBaseURL, "model", cfg.AntigravityModel)
+			models = append(models, aifallback.Named{Name: "antigravity", Model: client})
+		}
+	}
+	if cfg.GeminiAPIKey != "" {
+		if client, err := gemini.NewClient(ctx, cfg.GeminiAPIKey); err != nil {
+			slog.Warn("Gemini unavailable", "error", err)
+		} else {
+			slog.Info("Gemini enabled", "model", gemini.ModelFlash)
+			models = append(models, aifallback.Named{Name: "gemini", Model: client})
+		}
+	}
+
 	var categoryClassifier transaction.Classifier
 	var transactionParser transaction.TextParser
 	var receiptAnalyzer transaction.ReceiptAnalyzer
 	var insightGenerator advisor.InsightGenerator
 	var voiceTranscriber telegram.Transcriber
-	if cfg.AntigravityAPIKey != "" {
-		if agClient, err := antigravity.NewClient(cfg.AntigravityBaseURL, cfg.AntigravityAPIKey, cfg.AntigravityModel); err != nil {
-			slog.Warn("Antigravity unavailable, will try Gemini", "error", err)
-		} else {
-			slog.Info("Antigravity enabled", "baseURL", cfg.AntigravityBaseURL, "model", cfg.AntigravityModel)
-			categoryClassifier = agClient
-			transactionParser = agClient
-			receiptAnalyzer = agClient
-			insightGenerator = agClient
-			voiceTranscriber = agClient
-		}
-	}
-	if categoryClassifier == nil {
-		if geminiClient, err := gemini.NewClient(ctx, cfg.GeminiAPIKey); err != nil {
-			slog.Warn("Gemini unavailable, category classification and receipt scanning will degrade", "error", err)
-		} else {
-			slog.Info("Gemini enabled", "model", gemini.ModelFlash)
-			categoryClassifier = geminiClient
-			transactionParser = geminiClient
-			receiptAnalyzer = geminiClient
-			insightGenerator = geminiClient
-			voiceTranscriber = geminiClient
-		}
+	if len(models) > 0 {
+		categoryClassifier = models
+		transactionParser = models
+		receiptAnalyzer = models
+		insightGenerator = models
+		voiceTranscriber = models
+	} else {
+		slog.Warn("No AI available, category classification and receipt scanning will degrade")
 	}
 
 	advisorService := advisor.NewService(accountService, accountRepository, insightGenerator, quotaManager)
@@ -134,10 +134,11 @@ func main() {
 		receiptUploader,
 		cfg.TelegramBotToken,
 		cfg.TelegramWebhookSecret,
+		cfg.WebAppURL,
 	)
 	healthHandler := health.NewHandler(firebaseApp, cfg.Env)
 
-	// 6. Initialize Cron Scheduler
+	// 5. Initialize Cron Scheduler
 	// Generating a simple instance ID (e.g. hostname or random) for the leader lock
 	hostname, err := os.Hostname()
 	if err != nil || hostname == "" {
@@ -152,7 +153,7 @@ func main() {
 	}
 	defer cronManager.Stop()
 
-	// 7. Setup HTTP Router
+	// 6. Setup HTTP Router
 	router := gin.New()
 	router.Use(middleware.Recovery())
 	router.Use(middleware.Logger())
@@ -180,7 +181,7 @@ func main() {
 		telegramHandler.RegisterProtected(protected)
 	}
 
-	// 8. Start Server with Graceful Shutdown
+	// 7. Start Server with Graceful Shutdown
 	srv := &http.Server{
 		Addr:    fmt.Sprintf(":%s", cfg.Port),
 		Handler: router,
@@ -205,6 +206,13 @@ func main() {
 
 	if err := srv.Shutdown(ctxShutDown); err != nil {
 		slog.Error("Server forced to shutdown", "error", err)
+	}
+
+	// Updates already acknowledged to Telegram are never resent, so finish them.
+	ctxUpdates, cancelUpdates := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancelUpdates()
+	if err := telegramHandler.WaitForUpdates(ctxUpdates); err != nil {
+		slog.Error("Telegram updates abandoned at shutdown", "error", err)
 	}
 
 	slog.Info("Server exiting")

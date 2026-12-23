@@ -2,9 +2,14 @@ package account
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"cloud.google.com/go/firestore"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/mthidayat/dompet-cerdas-go/internal/domain"
 )
 
 // Collection names used across the three path variants.
@@ -33,6 +38,7 @@ const (
 type Context struct {
 	UserID          string
 	AccountID       string
+	AccountName     string
 	SharedAccountID string
 	Role            string
 	UsesLegacyPaths bool
@@ -73,10 +79,12 @@ func (ac *Context) PlansPath() string {
 	return ac.CollectionPath(CollectionPlans)
 }
 
-// CacheKey identifies this context for per-account caching. Shared accounts key
-// off the user's account stub ID rather than the shared workspace ID, matching
-// the legacy cache key format `${userId}:${accountId|'legacy'}`.
+// CacheKey identifies this context for per-account caching. Members of a shared
+// account share one entry, so a refresh by one of them reaches everybody.
 func (ac *Context) CacheKey() string {
+	if ac.IsShared() {
+		return "shared:" + ac.SharedAccountID
+	}
 	if ac.UsesLegacyPaths {
 		return ac.UserID + ":legacy"
 	}
@@ -127,49 +135,106 @@ func NewService(db *firestore.Client) *Service {
 
 // GetAccountContext resolves which path variant applies to the given user.
 //
-// preferredAccountID overrides the user's activeAccountId when non-empty. If
-// neither resolves to an existing account document, the legacy variant is used,
-// which is how pre-account-scoping users continue to work.
+// preferredAccountID overrides the user's activeAccountId. An id that no longer
+// exists falls through to the active account and then to the oldest one. The
+// legacy variant is used only for a user who has no account documents at all.
+//
+// A failed read is returned as an error, never treated as "legacy": doing so
+// used to write transactions where the web app does not look.
 func (s *Service) GetAccountContext(ctx context.Context, userID, preferredAccountID string) (*Context, error) {
 	userRef := s.db.Collection("users").Doc(userID)
-	userSnap, err := userRef.Get(ctx)
-	if err != nil {
-		return &Context{UserID: userID, UsesLegacyPaths: true}, nil
-	}
 
 	var userData struct {
 		ActiveAccountID string `firestore:"activeAccountId"`
 	}
-	if err := userSnap.DataTo(&userData); err != nil {
-		return &Context{UserID: userID, UsesLegacyPaths: true}, nil
-	}
-
-	resolvedAccountID := preferredAccountID
-	if resolvedAccountID == "" {
-		resolvedAccountID = userData.ActiveAccountID
-	}
-	resolvedAccountID = strings.TrimSpace(resolvedAccountID)
-
-	if resolvedAccountID != "" {
-		accountSnap, err := userRef.Collection("accounts").Doc(resolvedAccountID).Get(ctx)
-		if err == nil && accountSnap.Exists() {
-			var accountData struct {
-				SharedAccountID string `firestore:"sharedAccountId"`
-				Role            string `firestore:"role"`
-			}
-			if err := accountSnap.DataTo(&accountData); err == nil {
-				return &Context{
-					UserID:          userID,
-					AccountID:       resolvedAccountID,
-					SharedAccountID: accountData.SharedAccountID,
-					Role:            accountData.Role,
-					UsesLegacyPaths: false,
-				}, nil
-			}
+	userSnap, err := userRef.Get(ctx)
+	switch {
+	case status.Code(err) == codes.NotFound:
+	case err != nil:
+		return nil, fmt.Errorf("read user: %w", err)
+	default:
+		if err := userSnap.DataTo(&userData); err != nil {
+			return nil, fmt.Errorf("decode user: %w", err)
 		}
 	}
 
-	return &Context{UserID: userID, UsesLegacyPaths: true}, nil
+	for _, id := range []string{strings.TrimSpace(preferredAccountID), strings.TrimSpace(userData.ActiveAccountID)} {
+		if id == "" {
+			continue
+		}
+		snap, err := userRef.Collection("accounts").Doc(id).Get(ctx)
+		if status.Code(err) == codes.NotFound {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read account: %w", err)
+		}
+		return s.contextFromAccount(ctx, userID, snap)
+	}
+
+	oldestID, err := s.getFallbackUserAccountID(ctx, userID, "")
+	if err != nil {
+		return nil, fmt.Errorf("list accounts: %w", err)
+	}
+	if oldestID == "" {
+		return LegacyContext(userID), nil
+	}
+	snap, err := userRef.Collection("accounts").Doc(oldestID).Get(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("read account: %w", err)
+	}
+	return s.contextFromAccount(ctx, userID, snap)
+}
+
+func (s *Service) contextFromAccount(ctx context.Context, userID string, snap *firestore.DocumentSnapshot) (*Context, error) {
+	var data struct {
+		Name            string `firestore:"name"`
+		SharedAccountID string `firestore:"sharedAccountId"`
+		Role            string `firestore:"role"`
+	}
+	if err := snap.DataTo(&data); err != nil {
+		return nil, fmt.Errorf("decode account: %w", err)
+	}
+
+	if data.SharedAccountID != "" {
+		role, err := s.sharedAccountRole(ctx, data.SharedAccountID, userID)
+		if err != nil {
+			return nil, err
+		}
+		data.Role = role
+	}
+
+	return &Context{
+		UserID:          userID,
+		AccountID:       snap.Ref.ID,
+		AccountName:     data.Name,
+		SharedAccountID: data.SharedAccountID,
+		Role:            data.Role,
+	}, nil
+}
+
+// sharedAccountRole returns the user's role from the workspace itself.
+//
+// users/{uid}/accounts/* is writable by the client, so the sharedAccountId and
+// role stored there prove nothing. sharedAccounts/* is written only by this
+// server.
+func (s *Service) sharedAccountRole(ctx context.Context, sharedAccountID, userID string) (string, error) {
+	sharedRef := s.db.Collection("sharedAccounts").Doc(sharedAccountID)
+	snaps, err := s.db.GetAll(ctx, []*firestore.DocumentRef{sharedRef, sharedRef.Collection("members").Doc(userID)})
+	if err != nil {
+		return "", fmt.Errorf("read membership: %w", err)
+	}
+	shared, member := snaps[0], snaps[1]
+	if !shared.Exists() {
+		return "", ErrAccountNotFound
+	}
+	if owner, _ := shared.DataAt("ownerUserId"); owner == userID {
+		return string(domain.AccountRoleOwner), nil
+	}
+	if !member.Exists() {
+		return "", ErrPermissionDenied
+	}
+	return string(domain.AccountRoleMember), nil
 }
 
 // GetCollection returns the Firestore collection reference for this context.

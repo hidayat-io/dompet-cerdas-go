@@ -28,7 +28,6 @@ var ErrUnavailable = errors.New("financial analysis is unavailable")
 const (
 	healthSampleSize   = 50
 	spendingSampleSize = 100
-	detailFetchLimit   = 150
 )
 
 // Service produces the AI financial analyses.
@@ -77,6 +76,11 @@ func (s *Service) Analyze(ctx context.Context, userID, accountID string, mode Mo
 		return nil, err
 	}
 
+	if summary.TotalTransactions == 0 {
+		// Nothing to analyse: asking the model would cost quota for made-up advice.
+		return &AnalysisResult{Mode: string(mode), Markdown: NoDataReply, Summary: summary}, nil
+	}
+
 	reservation, err := s.quota.Reserve(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -84,10 +88,16 @@ func (s *Service) Analyze(ctx context.Context, userID, accountID string, mode Mo
 
 	text, usage, err := s.generator.GenerateInsights(ctx, BuildPrompt(mode, input), SystemInstruction)
 	if err != nil {
+		// The request may have failed because its context ended.
+		refundCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if refundErr := s.quota.Refund(refundCtx, userID); refundErr != nil {
+			slog.Error("advisor: failed to refund quota", "userId", userID, "error", refundErr)
+		}
 		return nil, err
 	}
 
-	if err := s.quota.Commit(ctx, userID, reservation.DailyTokensUsed, usage.TotalTokens); err != nil {
+	if err := s.quota.Commit(ctx, userID, usage.TotalTokens); err != nil {
 		// The answer is already produced; failing the request now would waste it.
 		slog.Error("advisor: failed to commit quota usage", "userId", userID, "error", err)
 	}
@@ -133,7 +143,6 @@ func (s *Service) buildInput(ctx context.Context, ac *account.Context, mode Mode
 		StartDate: start,
 		EndDate:   end,
 		SortBy:    transaction.SortByAmount,
-		Limit:     detailFetchLimit,
 	})
 	if err != nil {
 		return PromptInput{}, AnalysisSummary{}, err
@@ -205,7 +214,6 @@ func (s *Service) buildInput(ctx context.Context, ac *account.Context, mode Mode
 			return PromptInput{}, AnalysisSummary{}, err
 		}
 		input.Balance = transaction.NetBalance(allDetails)
-		summary.NetBalance = input.Balance
 	}
 
 	return input, summary, nil
@@ -217,7 +225,8 @@ func (s *Service) monthlySummaries(ctx context.Context, ac *account.Context, now
 	summaries := make([]MonthSummary, 0, n)
 
 	for i := 0; i < n; i++ {
-		month := now.AddDate(0, -i, 0)
+		// From the 1st: on the 31st, AddDate(0, -1, 0) lands in the same month again.
+		month := time.Date(now.Year(), now.Month()-time.Month(i), 1, 0, 0, 0, 0, now.Location())
 		start, end, err := datetime.ResolveRange("custom_month:"+month.Format("2006-01"), now)
 		if err != nil {
 			return nil, err

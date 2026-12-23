@@ -42,7 +42,46 @@ var hintAliasMap = map[string][]string{
 
 // incomeWordsPattern decides the fallback's preferred type when classification
 // fails, ported from the inline regex at bot/index.ts:306.
-var incomeWordsPattern = regexp.MustCompile(`(?i)gaji|salary|bonus|thr|fee|bayaran|komisi|income|pemasukan`)
+var incomeWordsPattern = regexp.MustCompile(`(?i)\b(?:gaji(?:an)?|salary|bonus|thr|fee|bayaran|komisi|income|pemasukan)\b`)
+
+// incomingPattern and outgoingPattern read the direction of the money, which
+// outranks topic words: "bayar gaji pembantu" is an expense and "terima utang
+// dari budi" is not a bill.
+var (
+	incomingPattern = regexp.MustCompile(`(?i)^(?:terima|nerima|dapat|dapet|dibayar)\b`)
+	outgoingPattern = regexp.MustCompile(`(?i)^(?:bayar(?:in|kan)?|beli(?:in|kan)?|kasih|ngasih|kirim|transfer|tf)\b|\bgaji\s+(?:pembantu|art|asisten|supir|sopir|karyawan|pegawai|tukang|satpam|suster|pengasuh)\b`)
+)
+
+// categoryHintRules are checked in order; the first match wins. Words are matched
+// whole, so "coffee" is not a "fee" and "botol" is not a "tol".
+var categoryHintRules = []struct {
+	hint    string
+	pattern *regexp.Regexp
+}{
+	{"Food", regexp.MustCompile(`(?i)\b(?:makan(?:an)?|sarapan|breakfast|lunch|dinner|warteg|warung|kopi|coffee|ngopi|cafe|kafe|resto(?:ran)?|restaurant|snack|camil(?:an)?|keripik|chips|roti|ayam|nasi|minum(?:an)?)\b`)},
+	{"Transportation", regexp.MustCompile(`(?i)\b(?:grab|gojek|ojek|ojol|bus|kereta|taxi|taksi|tol|parkir|bensin|bbm|pertamina|transport(?:asi)?)\b`)},
+	{"Shopping", regexp.MustCompile(`(?i)\b(?:belanja(?:an)?|shopping|market|minimarket|indomaret|alfamart|supermarket|mall)\b`)},
+	{"Bill", regexp.MustCompile(`(?i)\b(?:tagihan|bill|hutang|utang|cicilan|kredit|pinjaman)\b`)},
+	{"Income", incomeWordsPattern},
+}
+
+// categoryHintFor guesses the category family of a description, or "" when
+// nothing fits and the classifier should decide.
+func categoryHintFor(description string) string {
+	if incomingPattern.MatchString(description) {
+		return "Income"
+	}
+	for _, rule := range categoryHintRules {
+		if !rule.pattern.MatchString(description) {
+			continue
+		}
+		if rule.hint == "Income" && outgoingPattern.MatchString(description) {
+			return ""
+		}
+		return rule.hint
+	}
+	return ""
+}
 
 // belanjaNames, otherNames are the preferred fallback category names, ported
 // from getFallbackCategory (transactionService.ts:120).
@@ -126,12 +165,18 @@ func ResolveCategoryChoice(
 	if classifier != nil {
 		choice, err := classifier.ClassifyCategory(ctx, description, toCandidates(categories))
 		if err == nil && choice.Confidence != gemini.ConfidenceLow {
-			return CategoryChoice{choice.CategoryID, choice.CategoryName, choice.Confidence}, nil
+			confidence := choice.Confidence
+			if outgoingPattern.MatchString(description) && isIncomeCategory(categories, choice.CategoryID) {
+				// "bayar gaji ..." filed as income would flip the sign of the
+				// balance, so the user has to see it first.
+				confidence = gemini.ConfidenceLow
+			}
+			return CategoryChoice{choice.CategoryID, choice.CategoryName, confidence}, nil
 		}
 	}
 
 	preferred := domain.TransactionTypeExpense
-	if hint == "income" || incomeWordsPattern.MatchString(description) {
+	if hint == "income" || (incomeWordsPattern.MatchString(description) && !outgoingPattern.MatchString(description)) {
 		preferred = domain.TransactionTypeIncome
 	}
 
@@ -140,6 +185,15 @@ func ResolveCategoryChoice(
 		return CategoryChoice{}, err
 	}
 	return CategoryChoice{cat.ID, cat.Name, gemini.ConfidenceLow}, nil
+}
+
+func isIncomeCategory(categories []domain.Category, id string) bool {
+	for _, cat := range categories {
+		if cat.ID == id {
+			return cat.Type == domain.TransactionTypeIncome
+		}
+	}
+	return false
 }
 
 func toCandidates(categories []domain.Category) []gemini.CategoryCandidate {

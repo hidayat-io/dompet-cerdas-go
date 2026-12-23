@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+
+	"github.com/mthidayat/dompet-cerdas-go/internal/shared/money"
 )
 
 // ReceiptType classifies the kind of receipt scanned.
@@ -65,6 +67,21 @@ type ReceiptData struct {
 	Currency           string          `firestore:"currency"                      json:"currency"`
 	Notes              string          `firestore:"notes,omitempty"               json:"notes,omitempty"`
 	IsReceipt          bool            `firestore:"is_receipt,omitempty"          json:"is_receipt,omitempty"`
+}
+
+// UnmarshalJSON accepts every way a model writes the total. A strict int64 would
+// turn "totalAmount": 25000.00 into an unreadable receipt.
+func (r *ReceiptData) UnmarshalJSON(data []byte) error {
+	type plain ReceiptData
+	aux := struct {
+		*plain
+		TotalAmount json.RawMessage `json:"totalAmount"`
+	}{plain: (*plain)(r)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	r.TotalAmount, _ = money.ParseJSON(aux.TotalAmount)
+	return nil
 }
 
 // WebAnalysisMode selects which AI analysis the user wants.
@@ -150,6 +167,8 @@ type ParsedTransactionDraft struct {
 	Description  string `json:"description"`
 	CategoryHint string `json:"category_hint,omitempty"`
 	SourceText   string `json:"sourceText"`
+	// Date is "YYYY-MM-DD" when the message names a past day; empty means today.
+	Date string `json:"date,omitempty"`
 }
 
 // HybridTransactionParseResult is the output of the hybrid NLU+regex parser.
@@ -158,6 +177,9 @@ type HybridTransactionParseResult struct {
 	UsedAI              bool                     `json:"usedAI"`
 	Confidence          Confidence               `json:"confidence"`
 	ClarificationNeeded string                   `json:"clarificationNeeded,omitempty"`
+	// NeedsReview marks a reading that could be wrong (unclear nominal, a past
+	// date, a quantity multiplication), so it must be confirmed by the user.
+	NeedsReview bool `json:"needsReview,omitempty"`
 	// ConfidenceScore is only set by the receipt-photo path; the zero value
 	// must never open the auto-save gate for other AI results.
 	ConfidenceScore ConfidenceScore `json:"confidenceScore,omitempty"`

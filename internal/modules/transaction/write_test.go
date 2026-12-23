@@ -57,7 +57,7 @@ func TestResolveManualCategoryID_NoCategoriesNoOverrideIsAnError(t *testing.T) {
 }
 
 func TestBuildManualPayload(t *testing.T) {
-	payload := BuildManualPayload(25000, "c1", "Makan siang", "u1", "Budi", nil)
+	payload := BuildManualPayload(25000, "c1", "Makan siang", "u1", "Budi", nil, "")
 
 	if payload["amount"] != int64(25000) {
 		t.Errorf("amount = %v, want 25000", payload["amount"])
@@ -86,7 +86,7 @@ func TestBuildManualPayload_WritesAttachment(t *testing.T) {
 		Size: 4096,
 	}
 
-	got, ok := BuildManualPayload(25000, "c1", "Makan siang", "u1", "Budi", attachment)["attachment"].(map[string]interface{})
+	got, ok := BuildManualPayload(25000, "c1", "Makan siang", "u1", "Budi", attachment, "")["attachment"].(map[string]interface{})
 	if !ok {
 		t.Fatal("attachment must be written as a map")
 	}
@@ -102,7 +102,7 @@ func TestBuildManualPayload_WritesAttachment(t *testing.T) {
 }
 
 func TestBuildManualPayload_OmitsAttachmentWhenNil(t *testing.T) {
-	if _, present := BuildManualPayload(1, "c1", "x", "u1", "Budi", nil)["attachment"]; present {
+	if _, present := BuildManualPayload(1, "c1", "x", "u1", "Budi", nil, "")["attachment"]; present {
 		t.Error("attachment must be absent, not empty, when there is none")
 	}
 }
@@ -110,7 +110,7 @@ func TestBuildManualPayload_OmitsAttachmentWhenNil(t *testing.T) {
 // The legacy document has no "id" field; adding one would make Telegram rows
 // differ from the ones the web app writes.
 func TestBuildManualPayload_HasNoIDField(t *testing.T) {
-	if _, present := BuildManualPayload(1, "c1", "x", "u1", "Budi", nil)["id"]; present {
+	if _, present := BuildManualPayload(1, "c1", "x", "u1", "Budi", nil, "")["id"]; present {
 		t.Error("payload must not contain an id field")
 	}
 }
@@ -118,7 +118,7 @@ func TestBuildManualPayload_HasNoIDField(t *testing.T) {
 // Creator fields are omitted rather than written empty, matching
 // sanitizeFirestoreData dropping undefined values.
 func TestBuildManualPayload_OmitsCreatorWhenUnknown(t *testing.T) {
-	payload := BuildManualPayload(1, "c1", "x", "", "", nil)
+	payload := BuildManualPayload(1, "c1", "x", "", "", nil, "")
 
 	if _, present := payload["createdByUserId"]; present {
 		t.Error("createdByUserId must be absent, not empty")

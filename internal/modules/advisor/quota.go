@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"cloud.google.com/go/firestore"
@@ -33,6 +34,15 @@ var (
 	ErrCooldown      = errors.New("analysis cooldown active")
 	ErrQuotaExceeded = errors.New("daily analysis quota exceeded")
 )
+
+// limitError is a refusal whose text is shown to the user as is.
+type limitError struct {
+	kind    error
+	message string
+}
+
+func (e limitError) Error() string { return e.message }
+func (e limitError) Unwrap() error { return e.kind }
 
 func NewQuotaManager(db *firestore.Client) *QuotaManager {
 	return &QuotaManager{db: db}
@@ -70,16 +80,16 @@ func (qm *QuotaManager) Reserve(ctx context.Context, userID string) (*Reservatio
 		}
 
 		if !data.LastRequest.IsZero() && now.Sub(data.LastRequest) < CooldownDuration {
-			wait := int(CooldownDuration.Seconds() - now.Sub(data.LastRequest).Seconds())
-			return fmt.Errorf("%w: mohon tunggu %d detik sebelum analisis berikutnya", ErrCooldown, wait)
+			wait := int(math.Ceil((CooldownDuration - now.Sub(data.LastRequest)).Seconds()))
+			return limitError{ErrCooldown, fmt.Sprintf("Mohon tunggu %d detik sebelum analisis berikutnya.", wait)}
 		}
 
 		if data.DailyRequests >= DailyRequestLimit {
-			return fmt.Errorf("%w: batas analisis harian tercapai (%d analisis per hari)", ErrQuotaExceeded, DailyRequestLimit)
+			return limitError{ErrQuotaExceeded, fmt.Sprintf("Batas analisis harian tercapai (%d analisis per hari). Coba lagi besok ya.", DailyRequestLimit)}
 		}
 
 		if data.DailyTokensUsed+EstimatedTokens > DailyTokenLimit {
-			return fmt.Errorf("%w: batas token harian tercapai (%d token per hari)", ErrQuotaExceeded, DailyTokenLimit)
+			return limitError{ErrQuotaExceeded, "Kuota analisis hari ini sudah habis. Coba lagi besok ya."}
 		}
 
 		res.DailyTokensUsed = data.DailyTokensUsed
@@ -111,10 +121,21 @@ func (qm *QuotaManager) Reserve(ctx context.Context, userID string) (*Reservatio
 	return &res, nil
 }
 
-func (qm *QuotaManager) Commit(ctx context.Context, userID string, previousUsed int, actualTokens int) error {
-	ref := qm.db.Collection("web_ai_limits").Doc(userID)
-	_, err := ref.Update(ctx, []firestore.Update{
-		{Path: "dailyTokensUsed", Value: previousUsed + actualTokens},
+// Commit adds the tokens a finished analysis used. It increments, so two analyses
+// running at once (web and bot) both count.
+func (qm *QuotaManager) Commit(ctx context.Context, userID string, tokens int) error {
+	_, err := qm.db.Collection("web_ai_limits").Doc(userID).Update(ctx, []firestore.Update{
+		{Path: "dailyTokensUsed", Value: firestore.Increment(tokens)},
+		{Path: "updatedAt", Value: time.Now()},
+	})
+	return err
+}
+
+// Refund gives back a request that produced no answer, including its cooldown.
+func (qm *QuotaManager) Refund(ctx context.Context, userID string) error {
+	_, err := qm.db.Collection("web_ai_limits").Doc(userID).Update(ctx, []firestore.Update{
+		{Path: "dailyRequests", Value: firestore.Increment(-1)},
+		{Path: "lastRequest", Value: firestore.Delete},
 		{Path: "updatedAt", Value: time.Now()},
 	})
 	return err

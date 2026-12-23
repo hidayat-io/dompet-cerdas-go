@@ -59,9 +59,19 @@ func TestShouldRemindToday(t *testing.T) {
 			day:  14, hour: "09:00", want: false,
 		},
 		{
-			name: "right_day_wrong_hour",
+			name: "right_day_before_its_hour",
 			exp:  routineExpense{ReminderType: ReminderTypeCustom, ReminderDate: 15, ReminderTime: "09:00"},
-			day:  15, hour: "10:00", want: false,
+			day:  15, hour: "08:00", want: false,
+		},
+		{
+			name: "missed_run_is_caught_up",
+			exp:  routineExpense{ReminderType: ReminderTypeCustom, ReminderDate: 15, ReminderTime: "09:00"},
+			day:  15, hour: "12:00", want: true,
+		},
+		{
+			name: "too_late_to_catch_up",
+			exp:  routineExpense{ReminderType: ReminderTypeCustom, ReminderDate: 15, ReminderTime: "09:00"},
+			day:  15, hour: "13:00", want: false,
 		},
 		{
 			name: "missing_time_defaults_to_0800",

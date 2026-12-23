@@ -2,8 +2,8 @@ package account
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -42,8 +42,10 @@ func mapAccountError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, ErrInvalidArgument):
 		response.BadRequest(c, "Data tidak valid.", "INVALID_ARGUMENT", nil)
-	case errors.Is(err, ErrAccountNotFound), errors.Is(err, ErrInviteNotFound):
-		response.NotFound(c, err.Error())
+	case errors.Is(err, ErrAccountNotFound):
+		response.NotFound(c, "Akun tidak ditemukan.")
+	case errors.Is(err, ErrInviteNotFound):
+		response.NotFound(c, "Kode gabung tidak ditemukan. Cek lagi kodenya, atau minta kode baru.")
 	case errors.Is(err, ErrPermissionDenied):
 		response.Forbidden(c, "Akses ditolak.")
 	case errors.Is(err, ErrNotSharedAccount):
@@ -55,10 +57,11 @@ func mapAccountError(c *gin.Context, err error) {
 	case errors.Is(err, ErrLastAccountRequired):
 		response.FailedPrecondition(c, "Minimal harus ada satu Akun Keuangan yang tersisa.", "LAST_ACCOUNT")
 	case errors.Is(err, ErrMembersStillPresent):
-		response.FailedPrecondition(c, err.Error(), "MEMBERS_PRESENT")
+		response.FailedPrecondition(c, "Akun ini masih punya anggota lain. Minta mereka keluar dulu.", "MEMBERS_PRESENT")
 	case errors.Is(err, ErrAlreadyShared):
 		response.FailedPrecondition(c, "Akun sudah dibagikan.", "ALREADY_SHARED")
 	default:
+		slog.Error("account request failed", "path", c.FullPath(), "error", err)
 		response.InternalError(c)
 	}
 }
@@ -102,18 +105,15 @@ func (h *Handler) ShareExistingAccount(c *gin.Context) {
 		return
 	}
 
-	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		name = "Keuangan Bersama"
-	}
-
-	sharedAcc, err := h.service.StartSharedAccountMigration(c.Request.Context(), userID, req.AccountID, name)
+	email, _ := middleware.UserEmail(c)
+	displayName, _ := middleware.UserName(c)
+	sharedAcc, err := h.service.ShareExistingAccount(c.Request.Context(), userID, req.AccountID, req.Name, email, displayName)
 	if err != nil {
 		mapAccountError(c, err)
 		return
 	}
 
-	response.OK(c, "Proses migrasi akun bersama dimulai", sharedAcc)
+	response.OK(c, "Akun berhasil dibagikan", sharedAcc)
 }
 
 // JoinSharedAccount joins a shared workspace using an invite code.
@@ -188,7 +188,7 @@ func (h *Handler) RefreshCategoryCache(c *gin.Context) {
 
 	ac, err := h.service.GetAccountContext(c.Request.Context(), userID, req.AccountID)
 	if err != nil {
-		response.InternalError(c)
+		mapAccountError(c, err)
 		return
 	}
 

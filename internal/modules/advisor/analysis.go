@@ -69,7 +69,13 @@ var offTopicMarkers = []string{
 
 // IsOffTopic reports whether a generated answer drifted off-topic and should be
 // replaced with the standard refusal rather than shown.
+//
+// A refusal is a sentence or two; a full analysis may well contain "sebagai AI
+// advisor kamu", so long answers are left alone.
 func IsOffTopic(response string) bool {
+	if len([]rune(response)) > maxRefusalLength {
+		return false
+	}
 	lower := strings.ToLower(response)
 	for _, marker := range offTopicMarkers {
 		if strings.Contains(lower, marker) {
@@ -78,6 +84,11 @@ func IsOffTopic(response string) bool {
 	}
 	return false
 }
+
+const maxRefusalLength = 300
+
+// NoDataReply answers an analysis request for a month without transactions.
+const NoDataReply = "Belum ada transaksi bulan ini, jadi belum ada yang bisa dianalisis. Catat dulu beberapa transaksi, lalu coba lagi ya."
 
 // OffTopicReply is what the user sees when the model wandered.
 const OffTopicReply = "Maaf, saya hanya bisa menganalisis data transaksi keuangan yang tersedia. Ketik /help untuk panduan."

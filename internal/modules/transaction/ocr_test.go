@@ -3,11 +3,15 @@ package transaction
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"runtime"
 	"testing"
 
 	"github.com/mthidayat/dompet-cerdas-go/internal/domain"
@@ -201,5 +205,68 @@ func TestNormalizeReceiptData_AlwaysDefaultsDateToToday(t *testing.T) {
 	}
 	if !got.IsReceipt {
 		t.Error("a positive total must stay a receipt")
+	}
+}
+
+func TestAnalyzeReceipt_TotalWrittenAsDecimalOrText(t *testing.T) {
+	for _, total := range []string{`25000.00`, `"Rp 25.000"`, `25000`} {
+		var data domain.ReceiptData
+		if err := json.Unmarshal([]byte(`{"is_receipt":true,"merchant":"Toko","totalAmount":`+total+`}`), &data); err != nil {
+			t.Errorf("%s: %v", total, err)
+		}
+		if data.TotalAmount != 25_000 || data.Merchant != "Toko" || !data.IsReceipt {
+			t.Errorf("%s: data = %+v", total, data)
+		}
+	}
+}
+
+// withOrientation inserts an EXIF segment right after the JPEG start marker.
+func withOrientation(raw []byte, orientation byte) []byte {
+	tiff := []byte{'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, orientation, 0, 0, 0, 0, 0, 0}
+	segment := append([]byte("Exif\x00\x00"), tiff...)
+	out := append([]byte{}, raw[:2]...)
+	out = append(out, 0xFF, 0xE1, 0, byte(len(segment)+2))
+	out = append(out, segment...)
+	return append(out, raw[2:]...)
+}
+
+func TestCompressReceiptImage_TurnsSidewaysPhotosUpright(t *testing.T) {
+	// Red grows to the right in the stored image; orientation 6 means it has to
+	// be turned 90° clockwise, after which red grows downwards.
+	sideways := withOrientation(testImage(t, 200, 100, false), 6)
+	compressed, _ := CompressReceiptImage(sideways)
+	img, _, err := image.Decode(bytes.NewReader(compressed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := img.Bounds(); b.Dx() != 100 || b.Dy() != 200 {
+		t.Fatalf("size = %v, want 100x200", b)
+	}
+	top, _, _, _ := img.At(50, 5).RGBA()
+	bottom, _, _, _ := img.At(50, 195).RGBA()
+	if top >= bottom {
+		t.Errorf("red top = %d, bottom = %d: turned the wrong way", top, bottom)
+	}
+}
+
+func TestCompressReceiptImage_HugeImageIsNotUnpacked(t *testing.T) {
+	raw := testImage(t, 8, 8, true)
+	// Claim 30000x30000 in the PNG header; unpacking that would take 3.6 GB.
+	binary.BigEndian.PutUint32(raw[16:], 30_000)
+	binary.BigEndian.PutUint32(raw[20:], 30_000)
+	binary.BigEndian.PutUint32(raw[29:], crc32.ChecksumIEEE(raw[12:29]))
+	if _, _, err := image.DecodeConfig(bytes.NewReader(raw)); err != nil {
+		t.Fatal(err)
+	}
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, mimeType := CompressReceiptImage(raw)
+	if !bytes.Equal(got, raw) || mimeType != "image/png" {
+		t.Errorf("mime = %s, %d bytes, want the original PNG", mimeType, len(got))
+	}
+	runtime.ReadMemStats(&after)
+	if used := after.TotalAlloc - before.TotalAlloc; used > 50<<20 {
+		t.Errorf("%d MB allocated", used>>20)
 	}
 }

@@ -34,6 +34,7 @@ type TextTransactionSessionItem struct {
 	CategoryName string `firestore:"categoryName"              json:"categoryName"`
 	SourceText   string `firestore:"sourceText"                json:"sourceText"`
 	CategoryHint string `firestore:"category_hint,omitempty"   json:"category_hint,omitempty"`
+	Date         string `firestore:"date,omitempty"            json:"date,omitempty"` // empty means the day it is saved
 }
 
 // TextTransactionSession stores the state of a Telegram text-based transaction input.

@@ -27,6 +27,8 @@ type ManualInput struct {
 	CategoryName       string
 	CategoryIDOverride string
 	Attachment         *domain.Attachment
+	// Date is "YYYY-MM-DD"; empty means today in Asia/Jakarta.
+	Date string
 }
 
 // BuildManualPayload assembles the Firestore document for one manual
@@ -36,12 +38,15 @@ type ManualInput struct {
 // no "id" field and omits the creator fields entirely when unknown. Marshalling
 // the struct would introduce an empty id on every Telegram-created row and make
 // these documents differ from the ones the web app writes.
-func BuildManualPayload(amount int64, categoryID, description string, creatorUserID, creatorName string, attachment *domain.Attachment) map[string]interface{} {
+func BuildManualPayload(amount int64, categoryID, description string, creatorUserID, creatorName string, attachment *domain.Attachment, date string) map[string]interface{} {
+	if date == "" {
+		date = datetime.TodayString()
+	}
 	payload := map[string]interface{}{
 		"amount":      amount,
 		"categoryId":  categoryID,
 		"description": description,
-		"date":        datetime.TodayString(),
+		"date":        date,
 		"createdAt":   time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
 		"source":      string(domain.TransactionSourceTelegram),
 	}
@@ -117,7 +122,7 @@ func CreateManualBatch(
 		}
 	}
 
-	creatorName := repo.GetCreatorName(ctx, userID)
+	creatorName := repo.GetCreatorName(ctx, ac, userID)
 	collection := svc.GetTransactionsCollection(ac)
 
 	type pending struct {
@@ -137,7 +142,7 @@ func CreateManualBatch(
 		ref := collection.NewDoc()
 		writes = append(writes, pending{
 			ref:     ref,
-			payload: BuildManualPayload(item.Amount, categoryID, item.Description, userID, creatorName, item.Attachment),
+			payload: BuildManualPayload(item.Amount, categoryID, item.Description, userID, creatorName, item.Attachment, item.Date),
 		})
 		ids = append(ids, ref.ID)
 	}

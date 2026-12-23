@@ -9,13 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 
 	"github.com/mthidayat/dompet-cerdas-go/internal/domain"
 	"github.com/mthidayat/dompet-cerdas-go/internal/shared/gemini"
-	"github.com/mthidayat/dompet-cerdas-go/internal/shared/money"
 )
 
 const defaultModel = "gemini-3.6-flash-high"
@@ -106,6 +104,7 @@ func (c *Client) chatCompletion(ctx context.Context, messages []map[string]inter
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Usage struct {
 			PromptTokens     int `json:"prompt_tokens"`
@@ -118,6 +117,9 @@ func (c *Client) chatCompletion(ctx context.Context, messages []map[string]inter
 	}
 	if len(out.Choices) == 0 {
 		return "", gemini.Usage{}, errors.New("antigravity: empty choices")
+	}
+	if out.Choices[0].FinishReason == "length" {
+		return "", gemini.Usage{}, errors.New("antigravity: answer cut off")
 	}
 	usage := gemini.Usage{
 		PromptTokens:    out.Usage.PromptTokens,
@@ -207,20 +209,11 @@ func (c *Client) GenerateInsights(ctx context.Context, prompt string, systemInst
 		messages = append(messages, map[string]interface{}{"role": "system", "content": systemInstruction})
 	}
 	messages = append(messages, map[string]interface{}{"role": "user", "content": prompt})
-	return c.chatCompletion(ctx, messages, &temp, nil)
-}
-
-// Category helpers mirrored from gemini
-var (
-	leakedCurrencyRegex = regexp.MustCompile(`(?i)[\s.,;]?rp[\s.,]?\d[\d.,]*(?:k|rb|ribu|jt|juta|m|milyar|miliar)?\.?|[\s.,;]?idr\s*\d[\d.,]*\.?`)
-	indonesianDateRegex = regexp.MustCompile(`(?i)(?:pada\s+tanggal\s+|tgl\s+|tanggal\s+)\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|mei|jun(?:e)?|jul(?:y)?|agu(?:stus)?|sep(?:tember)?|okt(?:ober)?|nov(?:ember)?|des(?:ember)?)\s+\d{4}\.?(?:\s+\d{2}:\d{2})?`)
-)
-
-func cleanDescription(s string) string {
-	s = leakedCurrencyRegex.ReplaceAllString(s, " ")
-	s = indonesianDateRegex.ReplaceAllString(s, " ")
-	s = strings.Join(strings.Fields(s), " ")
-	return strings.TrimRight(s, ".,;:")
+	text, usage, err := c.chatCompletion(ctx, messages, &temp, nil)
+	if err == nil && text == "" {
+		err = errors.New("antigravity: empty answer")
+	}
+	return text, usage, err
 }
 
 func (c *Client) ClassifyCategory(ctx context.Context, description string, categories []gemini.CategoryCandidate) (gemini.CategoryChoice, error) {
@@ -304,96 +297,5 @@ Return ONLY valid JSON tanpa markdown:
 	if err != nil {
 		return nil, err
 	}
-	// Reuse gemini's parsing logic via helper
-	return parseTransactionResponse(raw, message)
-}
-
-// Helpers duplicated from gemini to avoid private access
-type transactionAmount struct {
-	Int    *int64 `json:"-"`
-	String string `json:"-"`
-}
-
-func (a *transactionAmount) UnmarshalJSON(data []byte) error {
-	var number int64
-	if err := json.Unmarshal(data, &number); err == nil {
-		a.Int = &number
-		return nil
-	}
-	return json.Unmarshal(data, &a.String)
-}
-
-type transactionParseItem struct {
-	Amount       transactionAmount `json:"amount"`
-	Description  string            `json:"description"`
-	CategoryHint string            `json:"category_hint"`
-	SourceText   string            `json:"sourceText"`
-}
-
-type transactionParseResponse struct {
-	Items               []transactionParseItem `json:"items"`
-	Confidence          string                 `json:"confidence"`
-	ClarificationNeeded string                 `json:"clarificationNeeded"`
-}
-
-func parseTransactionResponse(raw, message string) (*domain.HybridTransactionParseResult, error) {
-	// Use gemini's generic parser then normalize
-	resp, err := gemini.ParseJSONResult[transactionParseResponse](cleanCodeBlocks(raw))
-	if err != nil {
-		return nil, fmt.Errorf("parseTransaction: parse response: %w", err)
-	}
-	if len(resp.Items) == 0 {
-		return nil, errors.New("parseTransaction: no transaction items")
-	}
-	if len(resp.Items) > 20 {
-		return nil, errors.New("parseTransaction: too many transaction items")
-	}
-	items := make([]domain.ParsedTransactionDraft, 0, len(resp.Items))
-	for _, item := range resp.Items {
-		amount, err := parseTransactionAmount(item.Amount)
-		if err != nil {
-			return nil, fmt.Errorf("parseTransaction: invalid amount: %w", err)
-		}
-		description := cleanDescription(item.Description)
-		if amount <= 0 || description == "" {
-			return nil, errors.New("parseTransaction: invalid transaction item")
-		}
-		sourceText := strings.TrimSpace(item.SourceText)
-		if sourceText == "" {
-			sourceText = message
-		}
-		items = append(items, domain.ParsedTransactionDraft{
-			Amount:       amount,
-			Description:  description,
-			CategoryHint: strings.TrimSpace(item.CategoryHint),
-			SourceText:   sourceText,
-		})
-	}
-	confidence := domain.ConfidenceMedium
-	switch resp.Confidence {
-	case "high":
-		confidence = domain.ConfidenceHigh
-	case "low":
-		confidence = domain.ConfidenceLow
-	}
-	return &domain.HybridTransactionParseResult{
-		Items:               items,
-		UsedAI:              true,
-		Confidence:          confidence,
-		ClarificationNeeded: strings.TrimSpace(resp.ClarificationNeeded),
-	}, nil
-}
-
-func parseTransactionAmount(amount transactionAmount) (int64, error) {
-	if amount.Int != nil {
-		return *amount.Int, nil
-	}
-	if strings.TrimSpace(amount.String) == "" {
-		return 0, errors.New("missing amount")
-	}
-	parsed, ok := money.ParseAmount(amount.String)
-	if !ok {
-		return 0, fmt.Errorf("cannot parse %q", amount.String)
-	}
-	return parsed, nil
+	return gemini.ParseTransactionResponse(raw, message)
 }

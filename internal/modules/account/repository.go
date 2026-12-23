@@ -2,6 +2,7 @@ package account
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,36 +43,43 @@ func NewRepository(db *firestore.Client, service *Service) *Repository {
 	return &Repository{db: db, service: service}
 }
 
-// GetCreatorName resolves a user's display name, caching the result.
+// GetCreatorName resolves the name stamped on transactions a user records.
 //
-// The legacy creatorNameCache has no TTL. That is preserved here: display names
-// change rarely, and a stale name is cosmetic rather than financial.
-func (r *Repository) GetCreatorName(ctx context.Context, userID string) string {
-	if val, ok := r.creatorNameCache.Load(userID); ok {
-		if name, ok := val.(string); ok {
+// The name lives on the shared member document, written when the user creates or
+// joins a shared account. Users without one are known by their Telegram name.
+// The cache has no TTL: a stale name is cosmetic rather than financial.
+func (r *Repository) GetCreatorName(ctx context.Context, ac *Context, userID string) string {
+	key := ac.SharedAccountID + ":" + userID
+	if name, ok := r.creatorNameCache.Load(key); ok {
+		return name.(string)
+	}
+
+	type source struct {
+		doc   *firestore.DocumentRef
+		field string
+	}
+	user := r.db.Collection("users").Doc(userID)
+	sources := []source{
+		{user, "displayName"},
+		{user.Collection("telegram_link").Doc("main"), "firstName"},
+	}
+	if ac.IsShared() {
+		member := r.db.Collection("sharedAccounts").Doc(ac.SharedAccountID).Collection("members").Doc(userID)
+		sources = append([]source{{member, "displayName"}}, sources...)
+	}
+
+	for _, source := range sources {
+		snap, err := source.doc.Get(ctx)
+		if err != nil {
+			continue
+		}
+		value, _ := snap.DataAt(source.field)
+		if name, _ := value.(string); strings.TrimSpace(name) != "" {
+			r.creatorNameCache.Store(key, name)
 			return name
 		}
 	}
-
-	snap, err := r.db.Collection("users").Doc(userID).Get(ctx)
-	if err != nil {
-		return CreatorNameFallback
-	}
-
-	var data struct {
-		DisplayName string `firestore:"displayName"`
-	}
-	if err := snap.DataTo(&data); err != nil || data.DisplayName == "" {
-		return CreatorNameFallback
-	}
-
-	r.creatorNameCache.Store(userID, data.DisplayName)
-	return data.DisplayName
-}
-
-// InvalidateCreatorName drops a cached display name.
-func (r *Repository) InvalidateCreatorName(userID string) {
-	r.creatorNameCache.Delete(userID)
+	return CreatorNameFallback
 }
 
 // GetUserCategories returns the categories for the given context, served from

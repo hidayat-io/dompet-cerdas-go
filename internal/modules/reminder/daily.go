@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 
+	"cloud.google.com/go/firestore"
 	"google.golang.org/api/iterator"
 
 	"github.com/mthidayat/dompet-cerdas-go/internal/modules/account"
@@ -23,6 +24,8 @@ type telegramLink struct {
 	Active          bool   `firestore:"active"`
 	ReminderEnabled bool   `firestore:"reminderEnabled"`
 	ReminderTime    string `firestore:"reminderTime"`
+	// LastReminderDate is the day ("YYYY-MM-DD") a reminder last went out.
+	LastReminderDate string `firestore:"lastReminderDate"`
 }
 
 // processDailyNoTransactionReminders nudges users who logged nothing today,
@@ -57,7 +60,7 @@ func (cm *CronManager) processDailyNoTransactionReminders(ctx context.Context) {
 		if err := snap.DataTo(&link); err != nil {
 			continue
 		}
-		if !link.Active || !link.ReminderEnabled || link.ReminderTime != currentHour || link.TelegramID == 0 {
+		if !link.Active || !link.ReminderEnabled || !dueWithin(link.ReminderTime, currentHour) || link.LastReminderDate == today || link.TelegramID == 0 {
 			skipped++
 			continue
 		}
@@ -86,6 +89,9 @@ func (cm *CronManager) processDailyNoTransactionReminders(ctx context.Context) {
 		}
 
 		sent++
+		if _, err := snap.Ref.Update(ctx, []firestore.Update{{Path: "lastReminderDate", Value: today}}); err != nil {
+			slog.Error("daily reminders: failed to mark as sent", "userId", userID, "error", err)
+		}
 		slog.Info("daily reminder sent", "userId", userID, "telegramId", link.TelegramID)
 	}
 

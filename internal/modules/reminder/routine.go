@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/mthidayat/dompet-cerdas-go/internal/modules/telegram"
 	"github.com/mthidayat/dompet-cerdas-go/internal/shared/datetime"
 	"github.com/mthidayat/dompet-cerdas-go/internal/shared/money"
 )
@@ -35,6 +36,8 @@ type routineExpense struct {
 	ReminderDate    int    `firestore:"reminderDate"`
 	ReminderTime    string `firestore:"reminderTime"`
 	CreatedByUserID string `firestore:"createdByUserId"`
+	// LastReminderMonth is the month ("YYYY-MM") a reminder last went out.
+	LastReminderMonth string `firestore:"lastReminderMonth"`
 }
 
 // HourLabel renders an hour as the "HH:00" string the reminder fields store.
@@ -74,11 +77,29 @@ func ShouldRemindToday(exp routineExpense, day int, isStartOfMonth, isEndOfMonth
 	if expenseTime == "" {
 		expenseTime = DefaultReminderTime
 	}
-	if expenseTime != currentHour {
+	if !dueWithin(expenseTime, currentHour) {
 		should = false
 	}
 
 	return should
+}
+
+// catchUpHours is how long after its time a reminder is still sent, for when the
+// run at that hour failed or the service was restarting.
+const catchUpHours = 3
+
+// dueWithin reports whether an "HH:00" reminder time is now or just past.
+func dueWithin(reminderTime, currentHour string) bool {
+	due, err := time.Parse("15:04", reminderTime)
+	if err != nil {
+		return false
+	}
+	current, err := time.Parse("15:04", currentHour)
+	if err != nil {
+		return false
+	}
+	late := current.Hour() - due.Hour()
+	return late >= 0 && late <= catchUpHours
 }
 
 // FormatRoutineExpenseReminder builds the notification text.
@@ -88,7 +109,7 @@ func ShouldRemindToday(exp routineExpense, day int, isStartOfMonth, isEndOfMonth
 func FormatRoutineExpenseReminder(name string, amount int64) string {
 	return "🔔 *Pengingat Pengeluaran Rutin*\n\n" +
 		"Kamu punya tagihan/pengeluaran rutin yang belum dibayar untuk bulan ini:\n\n" +
-		"📋 *" + name + "*\n" +
+		"📋 *" + telegram.EscapeMarkdown(name) + "*\n" +
 		"💰 *" + money.FormatExact(amount) + "*\n\n" +
 		"Segera catat pembayarannya di aplikasi Dompet Cerdas."
 }
@@ -136,11 +157,23 @@ func (cm *CronManager) processRoutineExpenseReminders(ctx context.Context) {
 			skipped++
 			continue
 		}
+		if exp.LastReminderMonth == monthKey {
+			skipped++
+			continue
+		}
 
 		// routine_expenses lives under an account document; its payment records
 		// are a sibling collection on that same account.
 		accountRef := parentDocument(snap.Ref)
 		if accountRef == nil || exp.CreatedByUserID == "" {
+			continue
+		}
+
+		if current, err := cm.accountStillUsed(ctx, accountRef, exp.CreatedByUserID); err != nil {
+			slog.Error("routine reminders: failed to check account", "path", accountRef.Path, "error", err)
+			continue
+		} else if !current {
+			skipped++
 			continue
 		}
 
@@ -165,10 +198,43 @@ func (cm *CronManager) processRoutineExpenseReminders(ctx context.Context) {
 		}
 
 		sent++
+		if _, err := snap.Ref.Update(ctx, []firestore.Update{{Path: "lastReminderMonth", Value: monthKey}}); err != nil {
+			slog.Error("routine reminders: failed to mark as sent", "path", snap.Ref.Path, "error", err)
+		}
 		slog.Info("routine reminder sent", "expense", exp.Name, "userId", exp.CreatedByUserID, "telegramId", telegramID)
 	}
 
 	slog.Info("routine reminders finished", "sent", sent, "skipped", skipped, "hour", currentHour)
+}
+
+// accountStillUsed reports whether reminders for an account should still go to
+// this user. A converted account keeps its old bills at the private path, a
+// deleted one can leave them behind, and a member can have left.
+func (cm *CronManager) accountStillUsed(ctx context.Context, ref *firestore.DocumentRef, userID string) (bool, error) {
+	if ref.Parent.ID == "users" {
+		return ref.ID == userID, nil // legacy path, directly under the user
+	}
+
+	snap, err := ref.Get(ctx)
+	if status.Code(err) == codes.NotFound {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if ref.Parent.ID != "sharedAccounts" {
+		sharedAccountID, _ := snap.DataAt("sharedAccountId")
+		return sharedAccountID == nil || sharedAccountID == "", nil
+	}
+
+	if owner, _ := snap.DataAt("ownerUserId"); owner == userID {
+		return true, nil
+	}
+	_, err = ref.Collection("members").Doc(userID).Get(ctx)
+	if status.Code(err) == codes.NotFound {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // activeTelegramID resolves a user's live Telegram link, reporting false when

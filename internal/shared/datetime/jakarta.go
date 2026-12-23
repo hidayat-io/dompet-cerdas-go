@@ -51,6 +51,10 @@ func TodayString() string {
 //   - "this_month"          → 1st through last day of ref's month
 //   - "last_month"          → 1st through last day of the previous month
 //   - "custom_month:YYYY-MM" → 1st through last day of the given month
+//   - "previous_week"       → Monday through Sunday of the week before ref's
+//   - "last_days:N"         → the last N days including ref
+//   - "custom_year:YYYY"    → 1 January through 31 December of that year
+//   - "date:YYYY-MM-DD"     → that single day
 //   - "days_ago:N"          → a single day N days before ref (start == end)
 func ResolveRange(spec string, ref time.Time) (start, end string, err error) {
 	ref = ref.In(jakartaLoc)
@@ -150,6 +154,33 @@ func ResolveRange(spec string, ref time.Time) (start, end string, err error) {
 		// (start == end), not a range spanning N days. Preserved for
 		// backward compatibility.
 		day := ref.AddDate(0, 0, -n).Format(dateFmt)
+		return day, day, nil
+
+	case spec == "previous_week":
+		// ISO weekday, Monday = 1 .. Sunday = 7.
+		weekday := (int(ref.Weekday())+6)%7 + 1
+		sunday := ref.AddDate(0, 0, -weekday)
+		return sunday.AddDate(0, 0, -6).Format(dateFmt), sunday.Format(dateFmt), nil
+
+	case strings.HasPrefix(spec, "last_days:"):
+		n, err := strconv.Atoi(strings.TrimPrefix(spec, "last_days:"))
+		if err != nil || n < 1 {
+			return "", "", fmt.Errorf("invalid last_days spec: %q", spec)
+		}
+		return ref.AddDate(0, 0, 1-n).Format(dateFmt), ref.Format(dateFmt), nil
+
+	case strings.HasPrefix(spec, "custom_year:"):
+		year := strings.TrimPrefix(spec, "custom_year:")
+		if _, err := time.Parse("2006", year); err != nil {
+			return "", "", fmt.Errorf("invalid custom_year spec: %q", spec)
+		}
+		return year + "-01-01", year + "-12-31", nil
+
+	case strings.HasPrefix(spec, "date:"):
+		day := strings.TrimPrefix(spec, "date:")
+		if _, err := time.Parse(dateFmt, day); err != nil {
+			return "", "", fmt.Errorf("invalid date spec: %q", spec)
+		}
 		return day, day, nil
 
 	default:

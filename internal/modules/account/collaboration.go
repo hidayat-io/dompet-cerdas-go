@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -35,21 +36,11 @@ func nowISO() string {
 	return time.Now().UTC().Format(time.RFC3339Nano)
 }
 
-func buildMember(userID, role, email, displayName, now string) domain.SharedAccountMember {
-	return domain.SharedAccountMember{
-		UserID:      userID,
-		Role:        domain.AccountRole(role),
-		Email:       email,
-		DisplayName: displayName,
-		JoinedAt:    now,
-		UpdatedAt:   now,
-	}
-}
-
-// joinMemberData is a map, not domain.SharedAccountMember: Firestore rejects a
-// struct combined with MergeAll. Empty email/name are left out so rejoining does
+// memberData is a map, not domain.SharedAccountMember: Firestore rejects a
+// struct combined with MergeAll, and the struct would store an empty "id" that
+// hides the document id from the web app. Empty email/name are left out so rejoining does
 // not wipe values already stored.
-func joinMemberData(userID, role, email, displayName, joinedAt, now string) map[string]interface{} {
+func memberData(userID, role, email, displayName, joinedAt, now string) map[string]interface{} {
 	data := map[string]interface{}{
 		"userId":    userID,
 		"role":      role,
@@ -87,7 +78,7 @@ func (s *Service) CreateSharedAccount(ctx context.Context, userID, name, email, 
 		"createdAt":           now,
 		"updatedAt":           now,
 	})
-	batch.Set(memberRef, buildMember(userID, "OWNER", email, displayName, now))
+	batch.Set(memberRef, memberData(userID, "OWNER", email, displayName, now, now))
 	batch.Set(userAccountRef, map[string]interface{}{
 		"name":            name,
 		"role":            "OWNER",
@@ -134,7 +125,6 @@ func (s *Service) CreateSharedInviteCode(ctx context.Context, userID, accountID 
 
 	var accountData struct {
 		SharedAccountID string `firestore:"sharedAccountId"`
-		Role            string `firestore:"role"`
 	}
 	if err := snap.DataTo(&accountData); err != nil {
 		return nil, err
@@ -142,7 +132,11 @@ func (s *Service) CreateSharedInviteCode(ctx context.Context, userID, accountID 
 	if accountData.SharedAccountID == "" {
 		return nil, ErrNotSharedAccount
 	}
-	if accountData.Role != "OWNER" {
+	role, err := s.sharedAccountRole(ctx, accountData.SharedAccountID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if role != string(domain.AccountRoleOwner) {
 		return nil, ErrPermissionDenied
 	}
 
@@ -291,7 +285,7 @@ func (s *Service) JoinSharedAccountByCode(ctx context.Context, userID, rawCode, 
 	}
 
 	batch := s.db.Batch()
-	batch.Set(memberRef, joinMemberData(userID, role, email, displayName, joinedAt, now), firestore.MergeAll)
+	batch.Set(memberRef, memberData(userID, role, email, displayName, joinedAt, now), firestore.MergeAll)
 	batch.Set(accountRef, map[string]interface{}{
 		"name":            name,
 		"role":            role,
@@ -390,50 +384,104 @@ func (s *Service) RemoveSharedAccountAccess(ctx context.Context, userID, account
 	}
 	now := nowISO()
 
+	action := "LEFT"
 	if sharedData.OwnerUserID == userID {
-		members, err := sharedRef.Collection("members").Documents(ctx).GetAll()
-		if err != nil {
-			return nil, err
-		}
-		if len(members) > 1 {
-			return nil, fmt.Errorf("%w: %d other members remain", ErrMembersStillPresent, len(members)-1)
-		}
-		if err := s.deleteSharedWorkspaceDocuments(ctx, userID, accountID, accountData.SharedAccountID); err != nil {
-			return nil, err
-		}
-		if err := s.updateUserRoutingAfterSharedAccountChange(ctx, userID, accountID, fallbackID); err != nil {
-			return nil, err
-		}
-		return map[string]interface{}{
-			"success":           true,
-			"action":            "DELETED",
-			"accountId":         accountID,
-			"sharedAccountId":   accountData.SharedAccountID,
-			"name":              accountName,
-			"fallbackAccountId": fallbackID,
-			"updatedAt":         now,
-		}, nil
+		action = "DELETED"
 	}
-
-	batch := s.db.Batch()
-	batch.Delete(sharedRef.Collection("members").Doc(userID))
-	batch.Delete(userAccountRef)
-	if _, err := batch.Commit(ctx); err != nil {
-		return nil, err
-	}
-	if err := s.updateUserRoutingAfterSharedAccountChange(ctx, userID, accountID, fallbackID); err != nil {
+	if err := s.detachSharedAccount(ctx, userID, accountID, fallbackID, sharedRef, action == "DELETED"); err != nil {
 		return nil, err
 	}
 
 	return map[string]interface{}{
 		"success":           true,
-		"action":            "LEFT",
+		"action":            action,
 		"accountId":         accountID,
 		"sharedAccountId":   accountData.SharedAccountID,
 		"name":              accountName,
 		"fallbackAccountId": fallbackID,
 		"updatedAt":         now,
 	}, nil
+}
+
+// detachSharedAccount removes the user's access and points everything that used
+// the account at the fallback, in one transaction. With deleteWorkspace the
+// shared account itself goes too, provided nobody else is in it.
+//
+// The contents are cleaned up afterwards: without the account document nobody
+// can reach them, so a failure there leaves unused data but no broken account.
+func (s *Service) detachSharedAccount(ctx context.Context, userID, accountID, fallbackID string, sharedRef *firestore.DocumentRef, deleteWorkspace bool) error {
+	userRef := s.db.Collection("users").Doc(userID)
+	linkRef := userRef.Collection("telegram_link").Doc("main")
+
+	err := s.db.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		pointsHere := func(ref *firestore.DocumentRef, field string) (bool, error) {
+			snap, err := tx.Get(ref)
+			if status.Code(err) == codes.NotFound {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			value, _ := snap.DataAt(field)
+			return value == accountID, nil
+		}
+
+		isActive, err := pointsHere(userRef, "activeAccountId")
+		if err != nil {
+			return err
+		}
+		isTelegramDefault, err := pointsHere(linkRef, "defaultAccountId")
+		if err != nil {
+			return err
+		}
+		if deleteWorkspace {
+			members, err := tx.Documents(sharedRef.Collection("members")).GetAll()
+			if err != nil {
+				return err
+			}
+			others := 0
+			for _, member := range members {
+				if member.Ref.ID != userID {
+					others++
+				}
+			}
+			if others > 0 {
+				return fmt.Errorf("%w: %d other members remain", ErrMembersStillPresent, others)
+			}
+		}
+
+		now := nowISO()
+		if isActive {
+			if err := tx.Set(userRef, map[string]interface{}{"activeAccountId": fallbackID, "updatedAt": now}, firestore.MergeAll); err != nil {
+				return err
+			}
+		}
+		if isTelegramDefault {
+			if err := tx.Set(linkRef, map[string]interface{}{"defaultAccountId": fallbackID, "updatedAt": now}, firestore.MergeAll); err != nil {
+				return err
+			}
+		}
+		if deleteWorkspace {
+			if err := tx.Delete(sharedRef); err != nil {
+				return err
+			}
+		}
+		if err := tx.Delete(sharedRef.Collection("members").Doc(userID)); err != nil {
+			return err
+		}
+		return tx.Delete(userRef.Collection("accounts").Doc(accountID))
+	})
+	if err != nil || !deleteWorkspace {
+		return err
+	}
+
+	for _, collection := range []string{"categories", "transactions", "plans", "budgets", "simulations", "debts",
+		CollectionRoutineExpenses, CollectionRoutineExpenseRecords} {
+		if err := deleteCollection(ctx, s.db, sharedRef.Collection(collection)); err != nil {
+			slog.Error("delete shared account: contents left behind", "sharedAccountId", sharedRef.ID, "collection", collection, "error", err)
+		}
+	}
+	return nil
 }
 
 func (s *Service) getFallbackUserAccountID(ctx context.Context, userID, excludedAccountID string) (string, error) {
@@ -474,72 +522,6 @@ func (s *Service) getFallbackUserAccountID(ctx context.Context, userID, excluded
 		return remaining[i].id < remaining[j].id
 	})
 	return remaining[0].id, nil
-}
-
-func (s *Service) updateUserRoutingAfterSharedAccountChange(ctx context.Context, userID, targetAccountID, fallbackAccountID string) error {
-	userRef := s.db.Collection("users").Doc(userID)
-	userSnap, err := userRef.Get(ctx)
-	if err != nil && status.Code(err) != codes.NotFound {
-		return err
-	}
-	now := nowISO()
-	if userSnap != nil && userSnap.Exists() {
-		var data struct {
-			ActiveAccountID string `firestore:"activeAccountId"`
-		}
-		_ = userSnap.DataTo(&data)
-		if data.ActiveAccountID == targetAccountID {
-			if _, err := userRef.Set(ctx, map[string]interface{}{
-				"activeAccountId": fallbackAccountID,
-				"updatedAt":       now,
-			}, firestore.MergeAll); err != nil {
-				return err
-			}
-		}
-	}
-
-	tgRef := userRef.Collection("telegram_link").Doc("main")
-	tgSnap, err := tgRef.Get(ctx)
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			return nil
-		}
-		return err
-	}
-	if !tgSnap.Exists() {
-		return nil
-	}
-	var tgData struct {
-		DefaultAccountID string `firestore:"defaultAccountId"`
-	}
-	_ = tgSnap.DataTo(&tgData)
-	if tgData.DefaultAccountID == targetAccountID {
-		_, err = tgRef.Set(ctx, map[string]interface{}{
-			"defaultAccountId": fallbackAccountID,
-			"updatedAt":        now,
-		}, firestore.MergeAll)
-		return err
-	}
-	return nil
-}
-
-func (s *Service) deleteSharedWorkspaceDocuments(ctx context.Context, ownerUserID, accountID, sharedAccountID string) error {
-	sharedRef := s.db.Collection("sharedAccounts").Doc(sharedAccountID)
-	ownerAccountRef := s.db.Collection("users").Doc(ownerUserID).Collection("accounts").Doc(accountID)
-
-	cols := []string{"members", "categories", "transactions", "plans", "budgets", "simulations", "debts"}
-	for _, col := range cols {
-		if err := deleteCollection(ctx, s.db, sharedRef.Collection(col)); err != nil {
-			return err
-		}
-	}
-	if _, err := ownerAccountRef.Delete(ctx); err != nil && status.Code(err) != codes.NotFound {
-		return err
-	}
-	if _, err := sharedRef.Delete(ctx); err != nil && status.Code(err) != codes.NotFound {
-		return err
-	}
-	return nil
 }
 
 func deleteCollection(ctx context.Context, db *firestore.Client, col *firestore.CollectionRef) error {

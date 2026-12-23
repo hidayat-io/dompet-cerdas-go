@@ -17,6 +17,8 @@ var suffixMultipliers = map[string]float64{
 	"k":      1_000,
 	"rb":     1_000,
 	"ribu":   1_000,
+	"rebu":   1_000,
+	"rbu":    1_000,
 	"jt":     1_000_000,
 	"juta":   1_000_000,
 	"m":      1_000_000_000,
@@ -25,7 +27,11 @@ var suffixMultipliers = map[string]float64{
 }
 
 // suffixRegex matches a trailing Indonesian multiplier suffix.
-var suffixRegex = regexp.MustCompile(`(?i)(milyar|miliar|ribu|juta|rb|jt|k|m)$`)
+var suffixRegex = regexp.MustCompile(`(?i)(milyar|miliar|ribu|rebu|rbu|juta|rb|jt|k|m)$`)
+
+// decimalTailRegex matches a cents tail that must be dropped, not merged into the
+// amount: "50.000,00" is fifty thousand, not five million.
+var decimalTailRegex = regexp.MustCompile(`^(\d{1,3}(?:\.\d{3})+|\d{4,}),\d{1,2}$|^(\d{1,3}(?:,\d{3})+|\d{4,})\.\d{1,2}$`)
 
 // prefixRegex strips common Indonesian currency prefixes.
 var prefixRegex = regexp.MustCompile(`(?i)^(rp|idr)\s*`)
@@ -74,13 +80,32 @@ func ParseAmount(s string) (int64, bool) {
 	return int64(result), true
 }
 
+// ParseJSON reads an amount from a JSON value written by a model, which may be an
+// integer, a decimal, or a quoted string such as "Rp 25.000".
+func ParseJSON(data []byte) (int64, bool) {
+	text := strings.Trim(strings.TrimSpace(string(data)), `"`)
+	if amount, err := strconv.ParseInt(text, 10, 64); err == nil {
+		return amount, true
+	}
+	// Before ParseFloat: an unquoted 25.000 is the Indonesian 25 thousand.
+	if amount, ok := ParseAmount(text); ok {
+		return amount, true
+	}
+	number, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.Abs(number) > 1e15 {
+		return 0, false
+	}
+	return int64(math.Round(number)), true
+}
+
 // normalizeNumber parses a numeric string with Indonesian formatting conventions.
 //
 // WITH a suffix present: commas are treated as decimal separators.
 // Replace ',' with '.' then parse as float. So "2,5" → 2.5.
 //
 // WITHOUT a suffix: strip ALL '.' and ',' then parse as integer.
-// So "150.000" → 150000 and "20,000" → 20000.
+// So "150.000" → 150000 and "20,000" → 20000. A cents tail after a complete
+// amount is dropped first, so "50.000,00" → 50000.
 //
 // KNOWN WART (INHERITED BEHAVIOR): Without a suffix, "150.50" becomes 15050
 // because dots are stripped as thousands separators. This is preserved intentionally
@@ -98,6 +123,10 @@ func normalizeNumber(raw string, hasSuffix bool) (float64, bool) {
 			return 0, false
 		}
 		return val, true
+	}
+
+	if m := decimalTailRegex.FindStringSubmatch(raw); m != nil {
+		raw = m[1] + m[2]
 	}
 
 	// Without suffix: strip all separators and parse as integer.

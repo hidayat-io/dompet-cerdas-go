@@ -2,8 +2,10 @@ package telegram
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"time"
 
@@ -53,37 +55,49 @@ func (h *Handler) HandleWebhook(c *gin.Context) {
 			return
 		}
 		slog.Error("telegram webhook: failed to claim update", "updateId", updateID, "error", err)
-		c.String(http.StatusOK, "OK")
+		// Not claimed means not processed: a non-2xx makes Telegram send it again.
+		c.String(http.StatusServiceUnavailable, "RETRY")
 		return
 	}
 
-	// Route message asynchronously
-	go func(up map[string]interface{}, ref *firestore.DocumentRef) {
-		bgCtx := context.Background()
-		err := h.ProcessBotUpdate(bgCtx, up)
-
-		statusStr := "processed"
-		errMsg := ""
-		if err != nil {
-			statusStr = "failed"
-			errMsg = err.Error()
-			slog.Error("telegram bot processing failed", "updateId", updateID, "error", err)
-		}
-
-		updateData := map[string]interface{}{
-			"status":      statusStr,
-			"processedAt": time.Now(),
-		}
-		if errMsg != "" {
-			updateData["error"] = errMsg
-		}
-
-		markCtx, markCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer markCancel()
-		_, _ = ref.Set(markCtx, updateData, firestore.MergeAll)
-	}(update, docRef)
+	// Telegram gets its answer right away; the work continues in the background.
+	h.updates.Go(func() { h.processClaimedUpdate(updateID, update, docRef) })
 
 	c.String(http.StatusOK, "OK")
+}
+
+// updateTimeout bounds one update, including AI calls and downloads.
+const updateTimeout = 3 * time.Minute
+
+func (h *Handler) processClaimedUpdate(updateID int64, update map[string]interface{}, ref *firestore.DocumentRef) {
+	ctx, cancel := context.WithTimeout(context.Background(), updateTimeout)
+	defer cancel()
+
+	result := map[string]interface{}{"status": "processed"}
+	if err := runRecovered(func() error { return h.ProcessBotUpdate(ctx, update) }); err != nil {
+		result["status"] = "failed"
+		result["error"] = err.Error()
+		slog.Error("telegram bot processing failed", "updateId", updateID, "error", err)
+	}
+	result["processedAt"] = time.Now()
+
+	markCtx, markCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer markCancel()
+	if _, err := ref.Set(markCtx, result, firestore.MergeAll); err != nil {
+		slog.Warn("telegram webhook: failed to mark update", "updateId", updateID, "error", err)
+	}
+}
+
+// runRecovered turns a panic into an error. Outside a request the HTTP recovery
+// middleware does not apply, so one bad message would take down the whole API.
+func runRecovered(work func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("telegram update panicked", "panic", r, "stack", string(debug.Stack()))
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return work()
 }
 
 func extractUpdateID(update map[string]interface{}) (int64, bool) {

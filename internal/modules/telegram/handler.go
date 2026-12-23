@@ -1,7 +1,11 @@
 package telegram
 
 import (
+	"context"
 	"errors"
+	"log/slog"
+	"strings"
+	"sync"
 
 	"cloud.google.com/go/firestore"
 	"github.com/gin-gonic/gin"
@@ -27,6 +31,10 @@ type Handler struct {
 	transcriber       Transcriber
 	receipts          ReceiptUploader
 	webhookSecret     string
+	webAppURL         string
+
+	// updates tracks updates being processed after the webhook has replied.
+	updates sync.WaitGroup
 }
 
 // NewHandler wires the Telegram handler. The account service and repository are
@@ -47,7 +55,7 @@ func NewHandler(
 	advisorService *advisor.Service,
 	transcriber Transcriber,
 	receipts ReceiptUploader,
-	botToken, webhookSecret string,
+	botToken, webhookSecret, webAppURL string,
 ) *Handler {
 	bot := botapi.New(botToken)
 	return &Handler{
@@ -64,6 +72,24 @@ func NewHandler(
 		transcriber:       transcriber,
 		receipts:          receipts,
 		webhookSecret:     webhookSecret,
+		webAppURL:         strings.TrimRight(webAppURL, "/"),
+	}
+}
+
+// WaitForUpdates blocks until every accepted update is processed or ctx ends.
+// Telegram has already been told these were received and will not resend them, so
+// exiting without waiting would lose them.
+func (h *Handler) WaitForUpdates(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		h.updates.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -90,7 +116,10 @@ func mapLinkError(c *gin.Context, err error) {
 		response.FailedPrecondition(c, "Token sudah digunakan.", "USED_TOKEN")
 	case errors.Is(err, ErrTokenExpired):
 		response.FailedPrecondition(c, "Token sudah kedaluwarsa.", "EXPIRED_TOKEN")
+	case errors.Is(err, ErrNotLinkedToCaller):
+		response.Forbidden(c, "Telegram ini tidak terhubung ke akun kamu.")
 	default:
+		slog.Error("telegram link request failed", "path", c.FullPath(), "error", err)
 		response.InternalError(c)
 	}
 }
@@ -136,7 +165,7 @@ func (h *Handler) NotifyLinkSuccess(c *gin.Context) {
 	}
 
 	if err := h.linkService.NotifyLinkSuccess(c.Request.Context(), userID, req.TelegramID, req.AccountName); err != nil {
-		response.InternalErrorWithMessage(c, err.Error())
+		mapLinkError(c, err)
 		return
 	}
 

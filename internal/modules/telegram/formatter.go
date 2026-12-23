@@ -9,6 +9,7 @@ import (
 
 	"github.com/mthidayat/dompet-cerdas-go/internal/domain"
 	"github.com/mthidayat/dompet-cerdas-go/internal/modules/transaction"
+	"github.com/mthidayat/dompet-cerdas-go/internal/shared/datetime"
 	"github.com/mthidayat/dompet-cerdas-go/internal/shared/money"
 )
 
@@ -47,7 +48,11 @@ func WithAccountHeader(message string, accountName string) string {
 	return fmt.Sprintf("📁 *Akun: %s*\n\n%s", EscapeMarkdown(accountName), message)
 }
 
-// FormatDate renders a "YYYY-MM-DD" date as "15 Jan - Kamis".
+// nowFunc is replaced in tests.
+var nowFunc = datetime.Now
+
+// FormatDate renders a "YYYY-MM-DD" date as "15 Jan - Kamis", with the year when
+// it is not the current one.
 //
 // The weekday suffix is part of the legacy output (responseFormatter.ts:308)
 // even though the doc comment there says only "27 Jan"; the parity fixture
@@ -67,7 +72,11 @@ func FormatDate(dateStr string) string {
 	}
 	months := []string{"Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agt", "Sep", "Okt", "Nov", "Des"}
 	days := []string{"Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"}
-	return fmt.Sprintf("%d %s - %s", t.Day(), months[t.Month()-1], days[int(t.Weekday())])
+	day := fmt.Sprintf("%d %s", t.Day(), months[t.Month()-1])
+	if t.Year() != nowFunc().Year() {
+		day += fmt.Sprintf(" %d", t.Year())
+	}
+	return day + " - " + days[int(t.Weekday())]
 }
 
 // FormatTimeRange renders a time range identifier as the Indonesian phrase used
@@ -89,6 +98,22 @@ func FormatTimeRange(timeRange string) string {
 		return "bulan lalu"
 	case TimeRangeAllTime:
 		return "semua waktu"
+	case TimeRangePreviousWeek:
+		return "minggu lalu"
+	}
+
+	kind, value, _ := strings.Cut(timeRange, ":")
+	switch kind {
+	case "custom_month":
+		return customMonthLabel(value)
+	case "custom_year":
+		return "tahun " + value
+	case "last_days":
+		return value + " hari terakhir"
+	case "days_ago":
+		return value + " hari lalu"
+	case "date":
+		return "tanggal " + FormatDate(value)
 	default:
 		return timeRange
 	}
@@ -224,11 +249,6 @@ var singleDayRanges = map[string]bool{"hari ini": true, "kemarin": true}
 // FormatTransactionDetails renders a transaction listing, mirroring
 // formatTransactionDetails (responseFormatter.ts:380).
 //
-// The summary counts every row of a type, including rows whose category no
-// longer exists — those are typed as expenses by the query layer. This is why
-// the summary here can disagree with a "berapa pengeluaran" reply, which uses
-// SumByType and drops them. The behavior is inherited, not introduced.
-//
 // Multi-day output groups by date and renders descriptions plain; single-day
 // output numbers the rows and bolds descriptions. Both branches come from the
 // legacy formatter.
@@ -321,6 +341,7 @@ type DraftItem struct {
 	Amount       int64  `json:"amount"`
 	Description  string `json:"description"`
 	CategoryName string `json:"categoryName"`
+	Date         string `json:"date"` // set only when the transaction is not from today
 }
 
 // FormatTransactionDraftPreview renders the "check before saving" message that
@@ -345,11 +366,15 @@ func FormatTransactionDraftPreview(items []DraftItem, usedAI bool) string {
 
 	lines := make([]string, 0, len(items))
 	for i, item := range items {
-		lines = append(lines, fmt.Sprintf("%d. *%s*\n   💰 %s\n   📁 %s",
+		line := fmt.Sprintf("%d. *%s*\n   💰 %s\n   📁 %s",
 			i+1,
 			EscapeMarkdown(item.Description),
 			money.FormatExact(item.Amount),
-			EscapeMarkdown(item.CategoryName)))
+			EscapeMarkdown(item.CategoryName))
+		if item.Date != "" {
+			line += "\n   📅 " + FormatDate(item.Date)
+		}
+		lines = append(lines, line)
 	}
 
 	editHint := ""
@@ -380,11 +405,15 @@ func FormatTransactionBatchAdded(items []DraftItem) string {
 
 	lines := make([]string, 0, len(shown))
 	for i, item := range shown {
-		lines = append(lines, fmt.Sprintf("%d. %s • %s • %s",
+		line := fmt.Sprintf("%d. %s • %s • %s",
 			i+1,
 			EscapeMarkdown(item.Description),
 			money.FormatExact(item.Amount),
-			EscapeMarkdown(item.CategoryName)))
+			EscapeMarkdown(item.CategoryName))
+		if item.Date != "" {
+			line += " • " + FormatDate(item.Date)
+		}
+		lines = append(lines, line)
 	}
 
 	moreNotice := ""

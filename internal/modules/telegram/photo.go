@@ -89,7 +89,7 @@ func (h *Handler) handleReceiptPhoto(ctx context.Context, telegramID int64, file
 		}
 		if errors.Is(err, transaction.ErrQuotaExceeded) {
 			slog.Error("telegram photo: quota exceeded", "error", err)
-			return h.send(ctx, rc, "❌ Kuota AI sedang habis (Gemini spending cap).\n\nSilakan coba lagi nanti atau hubungi admin untuk menambah kuota di https://ai.google.dev/gemini-api/docs/billing#project-spend-caps.")
+			return h.send(ctx, rc, "❌ Scan struk sedang tidak bisa diproses.\n\nSilakan ketik transaksinya, misalnya: `belanja 125rb`, atau coba lagi nanti.")
 		}
 		slog.Error("telegram photo: analysis failed", "error", err)
 		return h.send(ctx, rc, "❌ Gagal membaca struk. Coba foto ulang dengan pencahayaan lebih baik.")
@@ -147,10 +147,11 @@ func receiptParseResult(receipt domain.ReceiptData, caption string) (*domain.Hyb
 const maxDescriptionLen = 80
 
 func shortenDescription(s string) string {
-	if len(s) <= maxDescriptionLen {
+	runes := []rune(s)
+	if len(runes) <= maxDescriptionLen {
 		return s
 	}
-	cut := s[:maxDescriptionLen]
+	cut := string(runes[:maxDescriptionLen])
 	if idx := strings.LastIndex(cut, " "); idx > 0 {
 		cut = cut[:idx]
 	}

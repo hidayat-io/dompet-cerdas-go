@@ -3,10 +3,13 @@ package transaction
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
+	"net/http"
+	"sync"
 
 	"github.com/disintegration/imaging"
 
@@ -41,27 +44,117 @@ type ReceiptAnalyzer interface {
 	AnalyzeReceiptVision(ctx context.Context, imageBytes []byte, mimeType string) (string, error)
 }
 
-// CompressReceiptImage downscales an image to at most receiptMaxWidth and
-// re-encodes it as JPEG.
+// maxDecodedBytes bounds the memory one photo may take once decoded; the service
+// runs with a 200 MB limit and a small file can unpack to a huge image.
+const maxDecodedBytes = 96 << 20
+
+// decoding lets one photo at a time be unpacked, for the same reason.
+var decoding sync.Mutex
+
+// CompressReceiptImage downscales an image to at most receiptMaxWidth, turns it
+// upright, and re-encodes it as JPEG.
 //
-// A decode failure is not fatal: the original bytes are returned so an exotic
-// but valid format still reaches the model, which is what the legacy sharp path
-// did when compression failed.
+// An image that cannot be decoded, or is too large to, is returned unchanged so
+// an exotic but valid format still reaches the model.
 func CompressReceiptImage(raw []byte) ([]byte, string) {
-	img, _, err := image.Decode(bytes.NewReader(raw))
+	original := http.DetectContentType(raw)
+
+	config, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
-		return raw, "image/jpeg"
+		return raw, original
+	}
+	bytesPerPixel := 4
+	if format == "jpeg" {
+		bytesPerPixel = 3
+	}
+	if config.Width*config.Height > maxDecodedBytes/bytesPerPixel {
+		return raw, original
 	}
 
-	if img.Bounds().Dx() > receiptMaxWidth {
+	decoding.Lock()
+	defer decoding.Unlock()
+
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return raw, original
+	}
+
+	orientation := 1
+	if format == "jpeg" {
+		orientation = jpegOrientation(raw)
+	}
+	// Resized before it is turned, because turning copies the whole image. From 5
+	// up the picture lies on its side, so its final width is the current height.
+	if orientation >= 5 {
+		if img.Bounds().Dy() > receiptMaxWidth {
+			img = imaging.Resize(img, 0, receiptMaxWidth, imaging.Lanczos)
+		}
+	} else if img.Bounds().Dx() > receiptMaxWidth {
 		img = imaging.Resize(img, receiptMaxWidth, 0, imaging.Lanczos)
 	}
+	img = upright(img, orientation)
 
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: receiptJPEGQuality}); err != nil {
-		return raw, "image/jpeg"
+		return raw, original
 	}
 	return buf.Bytes(), "image/jpeg"
+}
+
+// upright undoes the rotation an EXIF orientation value describes.
+func upright(img image.Image, orientation int) image.Image {
+	switch orientation {
+	case 2:
+		return imaging.FlipH(img)
+	case 3:
+		return imaging.Rotate180(img)
+	case 4:
+		return imaging.FlipV(img)
+	case 5:
+		return imaging.Transpose(img)
+	case 6:
+		return imaging.Rotate270(img)
+	case 7:
+		return imaging.Transverse(img)
+	case 8:
+		return imaging.Rotate90(img)
+	}
+	return img
+}
+
+// jpegOrientation reads the EXIF orientation tag (1-8), or 1 when there is none.
+// Phones store photos sideways plus this tag, and re-encoding drops the tag.
+func jpegOrientation(raw []byte) int {
+	for pos := 2; pos+4 <= len(raw) && raw[pos] == 0xFF; {
+		marker, size := raw[pos+1], int(binary.BigEndian.Uint16(raw[pos+2:]))
+		end := pos + 2 + size
+		if marker == 0xDA || size < 2 || end > len(raw) {
+			break
+		}
+		if tiff, ok := bytes.CutPrefix(raw[pos+4:end], []byte("Exif\x00\x00")); ok && marker == 0xE1 && len(tiff) >= 8 {
+			var order binary.ByteOrder = binary.LittleEndian
+			if tiff[0] == 'M' {
+				order = binary.BigEndian
+			}
+			directory := int64(order.Uint32(tiff[4:]))
+			if directory+2 > int64(len(tiff)) {
+				return 1
+			}
+			entries := tiff[directory+2:]
+			for range order.Uint16(tiff[directory:]) {
+				if len(entries) < 12 {
+					return 1
+				}
+				if order.Uint16(entries) == 0x0112 {
+					return int(order.Uint16(entries[8:]))
+				}
+				entries = entries[12:]
+			}
+			return 1
+		}
+		pos = end
+	}
+	return 1
 }
 
 // AnalyzeReceipt extracts structured data from a receipt photo, porting

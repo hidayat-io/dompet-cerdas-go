@@ -28,9 +28,12 @@ var (
 	// ErrSessionNotFound means the id is unknown — usually a draft from a
 	// previous deployment, or one already cleaned up.
 	ErrSessionNotFound = errors.New("session not found")
-	// ErrSessionExpired covers both the TTL and a session that is no longer
-	// pending, matching isTextTransactionSessionExpired (bot/index.ts:234).
-	ErrSessionExpired = errors.New("session expired or already resolved")
+	// ErrSessionExpired means the draft is older than sessionTTL.
+	ErrSessionExpired = errors.New("session expired")
+	// ErrSessionResolved means the draft was already saved, cancelled or emptied.
+	ErrSessionResolved = errors.New("session already resolved")
+	// ErrStaleKeyboard is a remove press on buttons from before the last change.
+	ErrStaleKeyboard = errors.New("keyboard is out of date")
 	// ErrSessionForeign means a different Telegram account pressed the button.
 	ErrSessionForeign = errors.New("session belongs to another telegram account")
 	// ErrItemIndexOutOfRange is a remove-item press for an item that is gone.
@@ -92,11 +95,16 @@ func (s *SessionStore) Get(ctx context.Context, sessionID string) (*domain.TextT
 	return &session, nil
 }
 
-// usable reports whether a session may still be acted on, mirroring
-// isTextTransactionSessionExpired.
+// Resolved reports whether a draft was already saved, cancelled or emptied.
+func (s *SessionStore) Resolved(ctx context.Context, sessionID string) bool {
+	session, err := s.Get(ctx, sessionID)
+	return err == nil && session.Status != domain.SessionStatusPending
+}
+
+// usable reports whether a session may still be acted on.
 func usable(session *domain.TextTransactionSession) error {
 	if session.Status != domain.SessionStatusPending {
-		return ErrSessionExpired
+		return ErrSessionResolved
 	}
 	if !session.CreatedAt.IsZero() && time.Since(session.CreatedAt) > sessionTTL {
 		return ErrSessionExpired
@@ -155,8 +163,7 @@ func (s *SessionStore) ClaimForSave(ctx context.Context, sessionID string, teleg
 }
 
 // Cancel marks a pending session cancelled. It is idempotent in effect: a second
-// press finds the session no longer pending and gets ErrSessionExpired, which
-// the caller reports as "already handled" rather than as a failure.
+// press finds the session no longer pending and gets ErrSessionResolved.
 func (s *SessionStore) Cancel(ctx context.Context, sessionID string, telegramID int64) (*domain.TextTransactionSession, error) {
 	var cancelled domain.TextTransactionSession
 
@@ -199,9 +206,12 @@ func (s *SessionStore) Cancel(ctx context.Context, sessionID string, telegramID 
 // RemoveItem drops one draft line and returns the session as it now stands, so
 // the caller can re-render the preview.
 //
+// count is how many items the pressed keyboard showed (0 when unknown): after a
+// removal the indexes shift, so a second press would delete the wrong item.
+//
 // Removing the last remaining item marks the session invalid rather than leaving
 // an empty draft that a later Save press could act on.
-func (s *SessionStore) RemoveItem(ctx context.Context, sessionID string, telegramID int64, index int) (*domain.TextTransactionSession, error) {
+func (s *SessionStore) RemoveItem(ctx context.Context, sessionID string, telegramID int64, index, count int) (*domain.TextTransactionSession, error) {
 	var updated domain.TextTransactionSession
 
 	err := s.db.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
@@ -224,6 +234,9 @@ func (s *SessionStore) RemoveItem(ctx context.Context, sessionID string, telegra
 		}
 		if err := usable(&session); err != nil {
 			return err
+		}
+		if count > 0 && count != len(session.Items) {
+			return ErrStaleKeyboard
 		}
 		if index < 0 || index >= len(session.Items) {
 			return ErrItemIndexOutOfRange

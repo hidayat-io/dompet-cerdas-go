@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -41,8 +42,9 @@ func buildDraftKeyboard(sessionID string, items []domain.TextTransactionSessionI
 		var row []map[string]string
 		for i := range items {
 			row = append(row, map[string]string{
-				"text":          "🗑 Hapus " + strconv.Itoa(i+1),
-				"callback_data": callbackDraftRemove + sessionID + "_" + strconv.Itoa(i),
+				"text": "🗑 Hapus " + strconv.Itoa(i+1),
+				// The item count tells a stale button from a current one.
+				"callback_data": fmt.Sprintf("%s%s_%d_%d", callbackDraftRemove, sessionID, i, len(items)),
 			})
 			if len(row) == 2 {
 				rows = append(rows, row)
@@ -57,6 +59,17 @@ func buildDraftKeyboard(sessionID string, items []domain.TextTransactionSessionI
 	return map[string]interface{}{"inline_keyboard": rows}
 }
 
+// draftSessionID returns the draft a button belongs to, or "" for other buttons.
+func draftSessionID(data string) string {
+	for _, prefix := range []string{callbackDraftSave, callbackDraftCancel, callbackDraftRemove} {
+		if rest, ok := strings.CutPrefix(data, prefix); ok {
+			sessionID, _, _ := strings.Cut(rest, "_")
+			return sessionID
+		}
+	}
+	return ""
+}
+
 // draftItems adapts session items for the formatters.
 func draftItems(items []domain.TextTransactionSessionItem) []DraftItem {
 	out := make([]DraftItem, 0, len(items))
@@ -65,6 +78,7 @@ func draftItems(items []domain.TextTransactionSessionItem) []DraftItem {
 			Amount:       item.Amount,
 			Description:  item.Description,
 			CategoryName: item.CategoryName,
+			Date:         item.Date,
 		})
 	}
 	return out
@@ -82,6 +96,7 @@ func manualInputs(items []domain.TextTransactionSessionItem, attachment *domain.
 			Description:        item.Description,
 			CategoryName:       item.CategoryName,
 			CategoryIDOverride: item.CategoryID,
+			Date:               item.Date,
 		}
 		if i == 0 {
 			input.Attachment = attachment
@@ -137,6 +152,7 @@ func (h *Handler) resolveDraftItems(
 			CategoryName: choice.CategoryName,
 			SourceText:   draft.SourceText,
 			CategoryHint: draft.CategoryHint,
+			Date:         draft.Date,
 		})
 	}
 
@@ -341,16 +357,31 @@ func (h *Handler) replaceDraftMessage(ctx context.Context, telegramID int64, mes
 // handleDraftSave commits a draft. The session is claimed atomically first, so
 // a double press cannot write the transactions twice.
 func (h *Handler) handleDraftSave(ctx context.Context, telegramID int64, messageID int, sessionID string) error {
-	session, err := h.sessions.ClaimForSave(ctx, sessionID, telegramID)
+	session, err := h.sessions.Get(ctx, sessionID)
 	if err != nil {
 		slog.Info("telegram draft save rejected", "sessionId", sessionID, "error", err)
 		return h.replaceDraftMessage(ctx, telegramID, messageID, sessionErrorMessage(err))
 	}
 
+	// Everything that can fail without writing comes before the claim, so that
+	// the same buttons still work when the user tries again.
 	rc, err := h.replyContextFor(ctx, telegramID, session.AccountID, session.AccountName)
 	if err != nil {
 		slog.Error("telegram draft save: no account context", "sessionId", sessionID, "error", err)
-		return h.replaceDraftMessage(ctx, telegramID, messageID, "❌ Terjadi kesalahan. Silakan coba lagi.")
+		if errors.Is(err, errDraftAccountGone) {
+			return h.replaceDraftMessage(ctx, telegramID, messageID,
+				"⚠️ Akun untuk draft ini sudah tidak tersedia. Kirim ulang transaksinya ya.")
+		}
+		return h.bot.SendMessage(ctx, telegramID, "❌ Terjadi kesalahan. Coba tekan *Simpan* lagi ya.", "Markdown")
+	}
+
+	session, err = h.sessions.ClaimForSave(ctx, sessionID, telegramID)
+	if errors.Is(err, ErrSessionResolved) {
+		return nil // the press that got here first reports the outcome
+	}
+	if err != nil {
+		slog.Info("telegram draft save rejected", "sessionId", sessionID, "error", err)
+		return h.replaceDraftMessage(ctx, telegramID, messageID, sessionErrorMessage(err))
 	}
 
 	attachment := h.uploadSessionReceipt(ctx, rc, session.AttachmentFileID)
@@ -370,6 +401,9 @@ func (h *Handler) handleDraftSave(ctx context.Context, telegramID int64, message
 
 func (h *Handler) handleDraftCancel(ctx context.Context, telegramID int64, messageID int, sessionID string) error {
 	session, err := h.sessions.Cancel(ctx, sessionID, telegramID)
+	if errors.Is(err, ErrSessionResolved) {
+		return nil
+	}
 	if err != nil {
 		slog.Info("telegram draft cancel rejected", "sessionId", sessionID, "error", err)
 		return h.replaceDraftMessage(ctx, telegramID, messageID, sessionErrorMessage(err))
@@ -388,13 +422,19 @@ func (h *Handler) handleDraftRemove(ctx context.Context, telegramID int64, messa
 		return h.replaceDraftMessage(ctx, telegramID, messageID, sessionErrorMessage(ErrItemIndexOutOfRange))
 	}
 
+	// Drafts sent before the count was added carry only the index.
+	indexPart, countPart, _ := strings.Cut(indexPart, "_")
+	count, _ := strconv.Atoi(countPart)
 	index, err := strconv.Atoi(indexPart)
 	if err != nil {
 		slog.Warn("telegram draft remove: non-numeric index", "payload", payload)
 		return h.replaceDraftMessage(ctx, telegramID, messageID, sessionErrorMessage(ErrItemIndexOutOfRange))
 	}
 
-	session, err := h.sessions.RemoveItem(ctx, sessionID, telegramID, index)
+	session, err := h.sessions.RemoveItem(ctx, sessionID, telegramID, index, count)
+	if errors.Is(err, ErrSessionResolved) || errors.Is(err, ErrStaleKeyboard) {
+		return nil // an earlier press already changed the draft and its buttons
+	}
 	if err != nil {
 		slog.Info("telegram draft remove rejected", "sessionId", sessionID, "error", err)
 		return h.replaceDraftMessage(ctx, telegramID, messageID, sessionErrorMessage(err))

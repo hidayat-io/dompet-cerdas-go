@@ -177,9 +177,24 @@ func (c *Client) GenerateInsights(ctx context.Context, prompt string, systemInst
 			usage.TotalTokens = int(resp.UsageMetadata.TotalTokenCount)
 		}
 
+		if err := complete(resp); err != nil {
+			return InsightResult{}, err
+		}
 		return InsightResult{Text: resp.Text(), Usage: usage}, nil
 	})
 	return res.Text, res.Usage, err
+}
+
+// complete rejects an answer that is empty or was cut off, which the API reports
+// as a success.
+func complete(resp *genai.GenerateContentResponse) error {
+	if strings.TrimSpace(resp.Text()) == "" {
+		return errors.New("gemini: empty answer")
+	}
+	if resp.Candidates[0].FinishReason == genai.FinishReasonMaxTokens {
+		return errors.New("gemini: answer cut off")
+	}
+	return nil
 }
 
 func cleanCodeBlocks(s string) string {
@@ -230,9 +245,8 @@ type transactionAmount struct {
 }
 
 func (a *transactionAmount) UnmarshalJSON(data []byte) error {
-	var number int64
-	if err := json.Unmarshal(data, &number); err == nil {
-		a.Int = &number
+	if amount, ok := money.ParseJSON(data); ok {
+		a.Int = &amount
 		return nil
 	}
 	return json.Unmarshal(data, &a.String)
@@ -288,6 +302,15 @@ Return ONLY valid JSON tanpa markdown:
 		return nil, err
 	}
 
+	return ParseTransactionResponse(raw, message)
+}
+
+// ErrNoTransaction means the model read the message and found no transaction, as
+// opposed to failing to answer.
+var ErrNoTransaction = errors.New("parseTransaction: no transaction items")
+
+// ParseTransactionResponse turns the model's JSON answer into drafts.
+func ParseTransactionResponse(raw, message string) (*domain.HybridTransactionParseResult, error) {
 	response, err := ParseJSONResult[transactionParseResponse](raw)
 	if err != nil {
 		return nil, fmt.Errorf("parseTransaction: parse response: %w", err)
@@ -320,7 +343,7 @@ func CleanReceiptNotes(s string) string {
 
 func normalizeTransactionParseResponse(response transactionParseResponse, message string) (*domain.HybridTransactionParseResult, error) {
 	if len(response.Items) == 0 {
-		return nil, errors.New("parseTransaction: no transaction items")
+		return nil, ErrNoTransaction
 	}
 	if len(response.Items) > 20 {
 		return nil, errors.New("parseTransaction: too many transaction items")

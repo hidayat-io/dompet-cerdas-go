@@ -130,7 +130,7 @@ func (h *Handler) handleVoiceMessage(ctx context.Context, telegramID int64, voic
 	if err != nil {
 		if gemini.IsQuotaExceeded(err) || antigravity.IsQuotaExceeded(err) {
 			slog.Error("telegram voice: quota exceeded", "error", err)
-			return h.send(ctx, rc, "❌ Kuota AI sedang habis (Gemini spending cap).\n\nVoice note tidak bisa diproses sekarang, silakan ketik manual atau coba lagi nanti.")
+			return h.send(ctx, rc, "❌ Voice note sedang tidak bisa diproses.\n\nSilakan ketik manual atau coba lagi nanti.")
 		}
 		slog.Error("telegram voice: transcription failed", "error", err)
 		return h.send(ctx, rc, "❌ Terjadi kesalahan saat memproses voice note. Silakan coba lagi.")
@@ -142,7 +142,10 @@ func (h *Handler) handleVoiceMessage(ctx context.Context, telegramID int64, voic
 			"⚠️ Voice note belum berhasil dipahami.\n\nCoba ulang dengan ucapan yang lebih jelas, singkat, dan langsung sebut transaksi ya.")
 	}
 
-	parsed := transaction.ParseLocally(transcript)
+	parsed, err := transaction.ParseWithFallback(ctx, transcript, h.transactionParser)
+	if err != nil {
+		slog.Warn("telegram voice: transcript not parsed", "userId", rc.userID, "error", err)
+	}
 	if parsed == nil || len(parsed.Items) == 0 {
 		return h.send(ctx, rc, FormatVoiceNotUnderstood(transcript))
 	}

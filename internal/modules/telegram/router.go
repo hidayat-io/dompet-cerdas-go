@@ -33,15 +33,21 @@ func (h *Handler) handleCallbackQuery(ctx context.Context, query map[string]inte
 	id, _ := query["id"].(string)
 	data, _ := query["data"].(string)
 
-	if id != "" {
-		_ = h.bot.AnswerCallbackQuery(ctx, id, "")
-	}
+	telegramID := callbackTelegramID(query)
 
-	if data == "" {
+	// A second press on a draft that is already done must not overwrite the
+	// message that says how it ended, so it only gets a short notice.
+	notice := ""
+	if sessionID := draftSessionID(data); sessionID != "" && h.sessions.Resolved(ctx, sessionID) {
+		notice = "Draft ini sudah diproses."
+	}
+	if id != "" {
+		_ = h.bot.AnswerCallbackQuery(ctx, id, notice)
+	}
+	if data == "" || notice != "" {
 		return nil
 	}
 
-	telegramID := callbackTelegramID(query)
 	if telegramID == 0 {
 		slog.Warn("telegram callback: cannot resolve chat id", "data", data)
 		return nil
@@ -186,7 +192,7 @@ func (h *Handler) handleStartCommand(ctx context.Context, telegramID int64, from
 
 	msg := "Selamat datang di *Dompet Cerdas*! 🤖\n\n" +
 		"Untuk menghubungkan akun Telegram Anda dengan Web App, silakan klik tautan di bawah ini (berlaku 5 menit):\n\n" +
-		"🔗 " + EscapeMarkdown(token)
+		"🔗 " + EscapeMarkdown(h.webAppURL+"/link-telegram?token="+token)
 	return h.bot.SendMessage(ctx, telegramID, msg, "Markdown")
 }
 
@@ -245,7 +251,7 @@ func (h *Handler) handleTextMessage(ctx context.Context, telegramID int64, text 
 		return h.bot.SendMessage(ctx, telegramID, "❌ Terjadi kesalahan. Silakan coba lagi.", "Markdown")
 	}
 
-	rc := replyContext{telegramID: telegramID, userID: userID, accountName: accountName, ac: ac}
+	rc := replyContext{telegramID: telegramID, userID: userID, accountName: displayAccountName(ac, accountName), ac: ac}
 
 	// Try the local parser first, then the AI fallback. ParseWithFallback keeps
 	// query messages out of the AI path before intent classification handles them.
@@ -258,7 +264,11 @@ func (h *Handler) handleTextMessage(ctx context.Context, telegramID int64, text 
 		return h.sendDraft(ctx, rc, parsed, text, domain.SessionSourceText, receiptImage{})
 	}
 
-	intent := DetectSimpleIntent(text)
+	if transaction.IsCorrectionRequest(text) {
+		return h.send(ctx, rc, "✏️ Hapus atau ubah transaksi belum bisa lewat chat. Buka menu *Riwayat* di aplikasi web ya.")
+	}
+
+	intent := classifyMessage(text, datetime.Now())
 	if intent == nil {
 		return h.send(ctx, rc, FormatUnknownIntent())
 	}
@@ -501,7 +511,7 @@ func (h *Handler) replyDetails(ctx context.Context, rc replyContext, p IntentPar
 
 	notice := ""
 	if clamped {
-		notice = "⚠️ Maksimal 30 transaksi. Menampilkan 30 transaksi terakhir."
+		notice = "⚠️ Maksimal 30 transaksi. Menampilkan 30 transaksi " + orderLabel(p.SortBy) + "."
 	}
 
 	// A limit with no time constraint searches all history, so that
@@ -542,6 +552,13 @@ func (h *Handler) replyDetails(ctx context.Context, rc replyContext, p IntentPar
 	return h.send(ctx, rc, FormatTransactionDetails(details, label, notice))
 }
 
+func orderLabel(sortBy string) string {
+	if sortBy == transaction.SortByAmount {
+		return "tertinggi"
+	}
+	return "terakhir"
+}
+
 // detailsLabel builds the phrase describing what was listed. A limit takes
 // precedence over the time range, because "10 transaksi terakhir" describes the
 // result better than "semua waktu" does.
@@ -555,10 +572,8 @@ func detailsLabel(p IntentParameters, effective IntentParameters, limit int) str
 	}
 
 	switch {
-	case limit > 0 && p.SortBy == transaction.SortByAmount:
-		return fmt.Sprintf("%d %s tertinggi", limit, typeLabel)
 	case limit > 0:
-		return fmt.Sprintf("%d %s terakhir", limit, typeLabel)
+		return fmt.Sprintf("%d %s %s", limit, typeLabel, orderLabel(p.SortBy))
 	case p.SpecificDate != "":
 		return "tanggal " + FormatDate(p.SpecificDate)
 	case p.DaysAgo > 0:
@@ -636,9 +651,16 @@ func (h *Handler) replyContextFor(ctx context.Context, telegramID int64, account
 	if err != nil {
 		return replyContext{}, err
 	}
+	if ac.AccountID != accountID {
+		return replyContext{}, errDraftAccountGone
+	}
 
 	return replyContext{telegramID: telegramID, userID: userID, accountName: accountName, ac: ac}, nil
 }
+
+// errDraftAccountGone means the account a draft was previewed against is gone,
+// so saving would silently land in a different account.
+var errDraftAccountGone = errors.New("draft account no longer exists")
 
 // errNotLinked means the Telegram account has no active DompetCerdas link.
 var errNotLinked = errors.New("telegram account is not linked")
@@ -662,7 +684,16 @@ func (h *Handler) replyContextForLink(ctx context.Context, telegramID int64) (re
 		return replyContext{}, err
 	}
 
-	return replyContext{telegramID: telegramID, userID: userID, accountName: accountName, ac: ac}, nil
+	return replyContext{telegramID: telegramID, userID: userID, accountName: displayAccountName(ac, accountName), ac: ac}, nil
+}
+
+// displayAccountName prefers the name of the account actually used. The name
+// stored on the link goes stale when the default account is changed from the web.
+func displayAccountName(ac *account.Context, linkName string) string {
+	if ac.AccountName != "" {
+		return ac.AccountName
+	}
+	return linkName
 }
 
 // replyAdvice runs an AI analysis and posts it.

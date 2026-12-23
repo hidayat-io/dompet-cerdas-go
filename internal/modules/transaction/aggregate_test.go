@@ -63,14 +63,14 @@ func TestSumByType_Empty(t *testing.T) {
 	}
 }
 
-// A transaction pointing at a deleted category is listed as an expense but must
-// not be summed, because getTotalExpenses filters on the expense category set.
-func TestSumByType_SkipsUnresolvedCategory(t *testing.T) {
+// The web app counts a transaction with a deleted category as an expense, so the
+// bot has to as well or the two show different balances.
+func TestSumByType_CountsUnresolvedCategory(t *testing.T) {
 	details := []Detail{expense("Makanan", 25_000), orphan(999_000)}
 
 	total, count := SumByType(details, domain.TransactionTypeExpense)
-	if total != 25_000 || count != 1 {
-		t.Errorf("expenses = (%d, %d), want (25000, 1) — orphan row must be skipped", total, count)
+	if total != 1_024_000 || count != 2 {
+		t.Errorf("expenses = (%d, %d), want (1024000, 2)", total, count)
 	}
 }
 
@@ -94,11 +94,11 @@ func TestNetBalance_NegativeWhenExpensesExceedIncome(t *testing.T) {
 	}
 }
 
-func TestNetBalance_SkipsUnresolvedCategory(t *testing.T) {
+func TestNetBalance_CountsUnresolvedCategory(t *testing.T) {
 	details := []Detail{income("Gaji", 100_000), orphan(70_000)}
 
-	if got := NetBalance(details); got != 100_000 {
-		t.Errorf("NetBalance = %d, want 100000 — orphan row must not subtract", got)
+	if got := NetBalance(details); got != 30_000 {
+		t.Errorf("NetBalance = %d, want 30000", got)
 	}
 }
 
@@ -162,14 +162,14 @@ func TestBuildCategoryBreakdown_MergesByNameAndKeepsFirstIcon(t *testing.T) {
 	}
 }
 
-func TestBuildCategoryBreakdown_SkipsUnresolvedCategory(t *testing.T) {
+func TestBuildCategoryBreakdown_CountsUnresolvedCategory(t *testing.T) {
 	got := BuildCategoryBreakdown([]Detail{expense("Makanan", 100_000), orphan(900_000)})
 
-	if len(got) != 1 {
-		t.Fatalf("len = %d, want 1 — orphan row must be excluded", len(got))
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2", len(got))
 	}
-	if got[0].Percentage != 100 {
-		t.Errorf("percentage = %v, want 100 — orphan must not dilute the share", got[0].Percentage)
+	if got[0].Percentage != 90 {
+		t.Errorf("percentage = %v, want 90", got[0].Percentage)
 	}
 }
 

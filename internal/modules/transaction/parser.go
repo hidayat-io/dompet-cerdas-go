@@ -7,8 +7,11 @@ import (
 	"strings"
 
 	"github.com/mthidayat/dompet-cerdas-go/internal/domain"
-	"github.com/mthidayat/dompet-cerdas-go/internal/shared/money"
+	"github.com/mthidayat/dompet-cerdas-go/internal/shared/datetime"
 )
+
+// nowFunc is replaced in tests that need a fixed date.
+var nowFunc = datetime.Now
 
 // TextParser is the AI fallback for free-form transaction messages.
 type TextParser interface {
@@ -20,6 +23,9 @@ type TextParser interface {
 // AI text results are marked as AI-generated and carry no confidence score, so
 // they never pass the auto-save gate.
 func ParseWithFallback(ctx context.Context, message string, parser TextParser) (*domain.HybridTransactionParseResult, error) {
+	if IsCorrectionRequest(message) {
+		return nil, nil
+	}
 	if !ShouldAttemptTransactionParsing(message) && !ShouldAttemptAITransactionParsing(message) {
 		return nil, nil
 	}
@@ -47,6 +53,14 @@ func ParseWithFallback(ctx context.Context, message string, parser TextParser) (
 		return nil, errors.New("AI returned too many transaction items")
 	}
 
+	// The AI parser does not report dates, so the message itself decides.
+	when := findEntryDate(message, nowFunc())
+	for i := range normalized {
+		if normalized[i].Date == "" {
+			normalized[i].Date = when.date
+		}
+	}
+
 	parsed.Items = normalized
 	parsed.UsedAI = true
 	return parsed, nil
@@ -67,11 +81,19 @@ var (
 	EntryPrefixRegex          = regexp.MustCompile(`(?i)^(tambah(?:in)?|catat(?:kan)?|input|masukin|masukan|record|log)\s+`)
 	ExplicitEntryVerb         = regexp.MustCompile(`(?i)^(tambah(?:in)?|catat(?:kan)?|input|masukin|masukan)\b`)
 	AITransactionActionRegex  = regexp.MustCompile(`(?i)\b(?:beli|bayar|makan|minum|kopi|parkir|belanja|transfer|top\s*up|isi\s+ulang|gaji|bonus|terima)\b`)
-	AINominalWordRegex        = regexp.MustCompile(`(?i)\b(?:ribu|juta|rupiah|rb|jt|milyar|miliar|seribu|sejuta)\b`)
-	AmountRegex               = regexp.MustCompile(`(?i)(?:rp\s*|idr\s*)?\d[\d.,]*\s*(?:k|rb|ribu|jt|juta|m|milyar|miliar)?\b`)
+	AINominalWordRegex        = regexp.MustCompile(`(?i)\b(?:ribu|rebu|rbu|juta|rupiah|rb|jt|milyar|miliar|seribu|sejuta)\b`)
+	AmountRegex               = regexp.MustCompile(`(?i)(?:rp\s*|idr\s*)?\d[\d.,]*\s*(?:k|rb|ribu|rebu|rbu|jt|juta|m|milyar|miliar)?\b`)
 	ProductVolumeSuffixRegex  = regexp.MustCompile(`(?i)^\d*(?:[.,]\d+)?\s*(?:ml|l|liter|litre)\b`)
+	CorrectionRequestRegex    = regexp.MustCompile(`(?i)^(?:tolong\s+)?(?:(?:hapus(?:in|kan)?|batalkan|batalin|undo|delete|cancel|edit|ubah|koreksi|revisi)\b|ganti\b.*\bjadi\b)`)
+	listMarkerRegex           = regexp.MustCompile(`^\s*(?:\d{1,2}[.)]\s+|[-•*]\s+)`)
 	LocalMultiEntrySeparator  = regexp.MustCompile(`(?i)\s+(?:dan|lalu|terus|trus|&)\s+`)
 )
+
+// IsCorrectionRequest reports a request to delete or change a transaction. The
+// bot cannot do that yet, and "hapus 25rb kopi" must never become a new expense.
+func IsCorrectionRequest(message string) bool {
+	return CorrectionRequestRegex.MatchString(strings.TrimSpace(message))
+}
 
 func ShouldAttemptAITransactionParsing(message string) bool {
 	trimmed := strings.TrimSpace(message)
@@ -96,18 +118,6 @@ func containsQueryKeywords(message string) bool {
 		}
 	}
 	return false
-}
-
-func amountMatches(message string) []string {
-	indexes := AmountRegex.FindAllStringIndex(message, -1)
-	matches := make([]string, 0, len(indexes))
-	for _, index := range indexes {
-		if ProductVolumeSuffixRegex.MatchString(message[index[1]:]) {
-			continue
-		}
-		matches = append(matches, message[index[0]:index[1]])
-	}
-	return matches
 }
 
 func looksLikeQueryMessage(message string) bool {
@@ -159,7 +169,11 @@ func ShouldAttemptTransactionParsing(message string) bool {
 		return false
 	}
 
-	if len(amountMatches(trimmed)) == 0 {
+	if IsCorrectionRequest(trimmed) {
+		return false
+	}
+
+	if hits, _ := findAmounts(trimmed); len(hits) == 0 {
 		return false
 	}
 
@@ -191,13 +205,24 @@ func ParseLocally(message string) *domain.HybridTransactionParseResult {
 		return nil
 	}
 
+	needsReview := false
 	items := make([]domain.ParsedTransactionDraft, 0, len(segments))
 	for _, segment := range segments {
-		item := extractManualTransactionLocal(segment)
+		item, review := extractManualTransactionLocal(segment)
 		if item == nil {
 			return nil
 		}
 		items = append(items, *item)
+		needsReview = needsReview || review
+	}
+
+	// "kemarin makan 25rb, parkir 5rb": a leading date covers the whole message.
+	if when := findEntryDate(segments[0], nowFunc()); when.date != "" && strings.TrimSpace(segments[0][:when.start]) == "" {
+		for i := range items {
+			if items[i].Date == "" {
+				items[i].Date = when.date
+			}
+		}
 	}
 
 	if len(items) == 0 {
@@ -210,14 +235,15 @@ func ParseLocally(message string) *domain.HybridTransactionParseResult {
 	// Confidence gates auto-save: only a single-item parse is confident enough to
 	// skip user confirmation (transactionParsingService.ts:271).
 	confidence := domain.Confidence("medium")
-	if len(items) == 1 {
+	if len(items) == 1 && !needsReview {
 		confidence = domain.Confidence("high")
 	}
 
 	return &domain.HybridTransactionParseResult{
-		Items:      items,
-		UsedAI:     false,
-		Confidence: confidence,
+		Items:       items,
+		UsedAI:      false,
+		Confidence:  confidence,
+		NeedsReview: needsReview,
 	}
 }
 
@@ -232,7 +258,8 @@ func splitCandidateSegments(message string) []string {
 		return nil
 	}
 
-	amountCount := len(amountMatches(normalized))
+	hits, _ := findAmounts(normalized)
+	amountCount := len(hits)
 
 	var raw []string
 	switch {
@@ -241,7 +268,7 @@ func splitCandidateSegments(message string) []string {
 	case strings.Contains(normalized, ";"):
 		raw = strings.Split(normalized, ";")
 	case amountCount > 1 && strings.Contains(normalized, ","):
-		raw = strings.Split(normalized, ",")
+		raw = splitAtCommas(normalized)
 	case amountCount > 1 && LocalMultiEntrySeparator.MatchString(normalized):
 		raw = LocalMultiEntrySeparator.Split(normalized, -1)
 	default:
@@ -250,6 +277,7 @@ func splitCandidateSegments(message string) []string {
 
 	segments := make([]string, 0, len(raw))
 	for _, s := range raw {
+		s = listMarkerRegex.ReplaceAllString(s, "")
 		s = strings.TrimSpace(EntryPrefixRegex.ReplaceAllString(s, ""))
 		if s != "" {
 			segments = append(segments, s)
@@ -258,7 +286,26 @@ func splitCandidateSegments(message string) []string {
 	return segments
 }
 
-func extractManualTransactionLocal(segment string) *domain.ParsedTransactionDraft {
+// splitAtCommas splits on commas except those inside a number, so "1,5jt kos"
+// is not torn into "1" and "5jt kos".
+func splitAtCommas(message string) []string {
+	isDigit := func(i int) bool { return i >= 0 && i < len(message) && message[i] >= '0' && message[i] <= '9' }
+
+	var parts []string
+	start := 0
+	for i := range len(message) {
+		if message[i] != ',' || (isDigit(i-1) && isDigit(i+1)) {
+			continue
+		}
+		parts = append(parts, message[start:i])
+		start = i + 1
+	}
+	return append(parts, message[start:])
+}
+
+// extractManualTransactionLocal reads one segment. needsReview is true when the
+// draft is plausible but must not be saved without confirmation.
+func extractManualTransactionLocal(segment string) (draft *domain.ParsedTransactionDraft, needsReview bool) {
 	catKeywordRegex := regexp.MustCompile(`(?i)\b(cat|categ|category|kategori|kat|ktg|ktgr|kate)\b\s*[:\-]?\s*([a-zA-ZÀ-ÿ0-9]+(?:\s+[a-zA-ZÀ-ÿ0-9]+){0,2})`)
 	var categoryHint string
 	cleanedMessage := segment
@@ -270,47 +317,36 @@ func extractManualTransactionLocal(segment string) *domain.ParsedTransactionDraf
 		cleanedMessage = strings.TrimSpace(cleanedMessage)
 	}
 
-	matches := amountMatches(cleanedMessage)
-	if len(matches) != 1 {
-		return nil
+	when := findEntryDate(cleanedMessage, nowFunc())
+	if when.date != "" {
+		cleanedMessage = strings.TrimSpace(strings.TrimSpace(cleanedMessage[:when.start]) + " " + strings.TrimSpace(cleanedMessage[when.end:]))
 	}
 
-	amountToken := matches[0]
-	amount, ok := money.ParseAmount(amountToken)
-	if !ok || amount <= 0 {
-		return nil
+	hits, strayNumber := findAmounts(cleanedMessage)
+	if len(hits) != 1 {
+		return nil, false
 	}
+	hit := hits[0]
 
-	tokenRegex := regexp.MustCompile("(?i)" + regexp.QuoteMeta(amountToken))
-	description := tokenRegex.ReplaceAllString(cleanedMessage, " ")
+	description := cleanedMessage[:hit.start] + " " + cleanedMessage[hit.end:]
 	description = regexp.MustCompile(`[\s:;\-–—]+$`).ReplaceAllString(description, "")
 	description = strings.TrimSpace(description)
 
 	if description == "" {
-		return nil
+		return nil, false
 	}
 
-	lowerDesc := strings.ToLower(description)
 	if categoryHint == "" {
-		if regexp.MustCompile(`(?i)makan|sarapan|breakfast|lunch|dinner|warteg|warung|kopi|cafe|resto|restaurant|snack|camil|camilan|keripik|chips|roti|ayam|nasi|minum`).MatchString(lowerDesc) {
-			categoryHint = "Food"
-		} else if regexp.MustCompile(`(?i)grab|gojek|ojek|bus|kereta|taxi|tol|parkir|bensin|bbm|pertamina|transport`).MatchString(lowerDesc) {
-			categoryHint = "Transportation"
-		} else if regexp.MustCompile(`(?i)belanja|shopping|market|minimarket|indomaret|alfamart|supermarket|mall`).MatchString(lowerDesc) {
-			categoryHint = "Shopping"
-		} else if regexp.MustCompile(`(?i)tagihan|bill|bayar\s+hutang|bayar\s+utang|hutang|utang|cicilan|kredit|pinjaman`).MatchString(lowerDesc) {
-			categoryHint = "Bill"
-		} else if regexp.MustCompile(`(?i)gaji|salary|fee|bayaran|komisi|bonus|thr|income|pemasukan`).MatchString(lowerDesc) {
-			categoryHint = "Income"
-		}
+		categoryHint = categoryHintFor(description)
 	}
 
 	return &domain.ParsedTransactionDraft{
-		Amount:       amount,
+		Amount:       hit.value,
 		Description:  description,
 		CategoryHint: categoryHint,
 		SourceText:   strings.TrimSpace(segment),
-	}
+		Date:         when.date,
+	}, hit.ambiguous || strayNumber || when.date != "" || when.unclear
 }
 
 // NormalizeParsedTransactionDrafts sanitizes the results.
@@ -339,7 +375,7 @@ const ReceiptAutoSaveConfidenceThreshold = 90
 // confidence was below "high", so a high-confidence classifier pick no longer
 // blocks a deterministic single-item parse.
 func ShouldAutoSave(result *domain.HybridTransactionParseResult, categoryUntrusted bool) bool {
-	if result == nil {
+	if result == nil || result.NeedsReview {
 		return false
 	}
 	if len(result.Items) != 1 || categoryUntrusted {
