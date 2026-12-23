@@ -46,6 +46,25 @@ func buildMember(userID, role, email, displayName, now string) domain.SharedAcco
 	}
 }
 
+// joinMemberData is a map, not domain.SharedAccountMember: Firestore rejects a
+// struct combined with MergeAll. Empty email/name are left out so rejoining does
+// not wipe values already stored.
+func joinMemberData(userID, role, email, displayName, joinedAt, now string) map[string]interface{} {
+	data := map[string]interface{}{
+		"userId":    userID,
+		"role":      role,
+		"joinedAt":  joinedAt,
+		"updatedAt": now,
+	}
+	if email != "" {
+		data["email"] = email
+	}
+	if displayName != "" {
+		data["displayName"] = displayName
+	}
+	return data
+}
+
 // CreateSharedAccount creates a brand-new shared workspace for the user.
 func (s *Service) CreateSharedAccount(ctx context.Context, userID, name, email, displayName string) (map[string]interface{}, error) {
 	name = strings.TrimSpace(name)
@@ -272,9 +291,7 @@ func (s *Service) JoinSharedAccountByCode(ctx context.Context, userID, rawCode, 
 	}
 
 	batch := s.db.Batch()
-	member := buildMember(userID, role, email, displayName, now)
-	member.JoinedAt = joinedAt
-	batch.Set(memberRef, member, firestore.MergeAll)
+	batch.Set(memberRef, joinMemberData(userID, role, email, displayName, joinedAt, now), firestore.MergeAll)
 	batch.Set(accountRef, map[string]interface{}{
 		"name":            name,
 		"role":            role,
