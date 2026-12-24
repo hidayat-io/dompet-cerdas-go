@@ -407,3 +407,54 @@ func TestJoinSharedAccountByCode_KeepsActiveAccount(t *testing.T) {
 		}
 	}
 }
+
+func TestRenameAccount(t *testing.T) {
+	db := firestoretest.New(t, nil)
+	firestoretest.Seed(t, db, docs{
+		"users/u1/accounts/a1":         {"name": "Pribadi", "createdAt": "2026-01-01"},
+		"users/u1/accounts/a2":         {"name": "YPP", "sharedAccountId": "s1"},
+		"sharedAccounts/s1":            {"name": "Keuangan Bersama", "ownerUserId": "u1", "inviteCode": "X"},
+		"sharedAccounts/s1/members/u1": {"role": "OWNER"},
+		"sharedAccounts/s1/members/u2": {"role": "MEMBER"},
+		"users/u2/accounts/b1":         {"name": "Pribadi"},
+		// The role here is writable by the client and must not be trusted.
+		"users/u2/accounts/b2": {"name": "Keuangan Bersama", "sharedAccountId": "s1", "role": "OWNER"},
+	})
+	s := NewService(db)
+	ctx := context.Background()
+
+	for _, tt := range []struct {
+		user, account, name string
+		want                error
+	}{
+		{"u1", "a1", "  ", ErrInvalidArgument},
+		{"u1", "a1", strings.Repeat("a", 61), ErrInvalidArgument},
+		{"u1", "tidak-ada", "Baru", ErrAccountNotFound},
+		{"u2", "b2", "Dibajak", ErrPermissionDenied},
+	} {
+		if _, err := s.RenameAccount(ctx, tt.user, tt.account, tt.name); !errors.Is(err, tt.want) {
+			t.Errorf("%s/%s %q: err = %v, want %v", tt.user, tt.account, tt.name, err, tt.want)
+		}
+	}
+
+	if _, err := s.RenameAccount(ctx, "u1", "a1", " Harian "); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RenameAccount(ctx, "u1", "a2", "Yayasan"); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{
+		"users/u1/accounts/a1": "Harian",
+		"users/u1/accounts/a2": "Yayasan",
+		"sharedAccounts/s1":    "Yayasan",
+		"users/u2/accounts/b2": "Yayasan",
+		"users/u2/accounts/b1": "Pribadi",
+	} {
+		if got := field(t, db, path, "name"); got != want {
+			t.Errorf("%s = %v, want %v", path, got, want)
+		}
+	}
+	if got := field(t, db, "sharedAccounts/s1", "inviteCode"); got != "X" {
+		t.Errorf("other fields were lost: inviteCode = %v", got)
+	}
+}

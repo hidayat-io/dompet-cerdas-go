@@ -35,6 +35,7 @@ func (h *Handler) Register(rg *gin.RouterGroup) {
 		shared.POST("/:id/invite-code", h.CreateSharedInviteCode)
 	}
 
+	rg.PATCH("/accounts/:id", h.RenameAccount)
 	rg.POST("/categories/refresh-cache", h.RefreshCategoryCache)
 }
 
@@ -137,6 +138,28 @@ func (h *Handler) JoinSharedAccount(c *gin.Context) {
 		return
 	}
 	response.OK(c, "Berhasil bergabung ke akun bersama", result)
+}
+
+// RenameAccount changes the name of a private account, or of a shared one the
+// caller owns.
+func (h *Handler) RenameAccount(c *gin.Context) {
+	userID, ok := middleware.RequireAuth(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Name string `json:"name" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Nama akun wajib diisi.", "INVALID_REQUEST", err.Error())
+		return
+	}
+	name, err := h.service.RenameAccount(c.Request.Context(), userID, c.Param("id"), req.Name)
+	if err != nil {
+		mapAccountError(c, err)
+		return
+	}
+	response.OK(c, "Nama akun diperbarui", gin.H{"accountId": c.Param("id"), "name": name})
 }
 
 // RemoveSharedAccountAccess deletes the workspace (owner) or leaves it (member).
