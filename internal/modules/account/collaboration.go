@@ -254,6 +254,18 @@ func (s *Service) JoinSharedAccountByCode(ctx context.Context, userID, rawCode, 
 		}
 	}
 
+	// Joining must not change which account the user records in: they would keep
+	// adding transactions without noticing these land in the new one.
+	userSnap, err := userRef.Get(ctx)
+	if err != nil && status.Code(err) != codes.NotFound {
+		return nil, err
+	}
+	activeAccountID := ""
+	if err == nil {
+		value, _ := userSnap.DataAt("activeAccountId")
+		activeAccountID, _ = value.(string)
+	}
+
 	memberRef := sharedDoc.Ref.Collection("members").Doc(userID)
 	memberSnap, err := memberRef.Get(ctx)
 	role := "MEMBER"
@@ -294,10 +306,12 @@ func (s *Service) JoinSharedAccountByCode(ctx context.Context, userID, rawCode, 
 		"createdAt":       existingCreatedAt,
 		"updatedAt":       now,
 	}, firestore.MergeAll)
-	batch.Set(userRef, map[string]interface{}{
-		"activeAccountId": accountRef.ID,
-		"updatedAt":       now,
-	}, firestore.MergeAll)
+	if activeAccountID == "" {
+		batch.Set(userRef, map[string]interface{}{
+			"activeAccountId": accountRef.ID,
+			"updatedAt":       now,
+		}, firestore.MergeAll)
+	}
 
 	if _, err := batch.Commit(ctx); err != nil {
 		return nil, err

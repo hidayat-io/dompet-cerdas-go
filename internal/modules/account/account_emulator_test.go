@@ -384,3 +384,26 @@ func TestGetCreatorName(t *testing.T) {
 		}
 	}
 }
+
+func TestJoinSharedAccountByCode_KeepsActiveAccount(t *testing.T) {
+	db := firestoretest.New(t, nil)
+	firestoretest.Seed(t, db, docs{
+		"sharedAccounts/s1":    {"name": "YPP", "ownerUserId": "u1", "inviteCode": "ABCD2345"},
+		"users/u2":             {"activeAccountId": "b1"},
+		"users/u2/accounts/b1": {"name": "Keluarga"},
+		"users/baru":           {"name": "belum punya akun"},
+	})
+	s := NewService(db)
+	for user, want := range map[string]string{"u2": "b1", "baru": ""} {
+		result, err := s.JoinSharedAccountByCode(context.Background(), user, "ABCD2345", "", "Budi")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want == "" {
+			want = result["accountId"].(string)
+		}
+		if got := field(t, db, "users/"+user, "activeAccountId"); got != want {
+			t.Errorf("%s: activeAccountId = %v, want %v", user, got, want)
+		}
+	}
+}
