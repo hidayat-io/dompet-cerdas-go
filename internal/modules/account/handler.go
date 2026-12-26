@@ -36,6 +36,7 @@ func (h *Handler) Register(rg *gin.RouterGroup) {
 	}
 
 	rg.PATCH("/accounts/:id", h.RenameAccount)
+	rg.POST("/accounts/:id/move-transaction", h.MoveTransaction)
 	rg.POST("/categories/refresh-cache", h.RefreshCategoryCache)
 }
 
@@ -45,6 +46,12 @@ func mapAccountError(c *gin.Context, err error) {
 		response.BadRequest(c, "Data tidak valid.", "INVALID_ARGUMENT", nil)
 	case errors.Is(err, ErrAccountNotFound):
 		response.NotFound(c, "Akun tidak ditemukan.")
+	case errors.Is(err, ErrTransactionNotFound):
+		response.NotFound(c, "Transaksi tidak ditemukan. Mungkin sudah dihapus atau belum tersinkron.")
+	case errors.Is(err, ErrTransactionChanged):
+		response.FailedPrecondition(c, "Transaksi baru saja berubah. Coba lagi.", "TRANSACTION_CHANGED")
+	case errors.Is(err, ErrCategoryMissing):
+		response.FailedPrecondition(c, "Kategori transaksi ini sudah dihapus. Pilih kategori dulu lewat Edit transaksi.", "CATEGORY_MISSING")
 	case errors.Is(err, ErrInviteNotFound):
 		response.NotFound(c, "Kode gabung tidak ditemukan. Cek lagi kodenya, atau minta kode baru.")
 	case errors.Is(err, ErrPermissionDenied):
@@ -160,6 +167,32 @@ func (h *Handler) RenameAccount(c *gin.Context) {
 		return
 	}
 	response.OK(c, "Nama akun diperbarui", gin.H{"accountId": c.Param("id"), "name": name})
+}
+
+// MoveTransaction moves one transaction from account :id to another account.
+func (h *Handler) MoveTransaction(c *gin.Context) {
+	userID, ok := middleware.RequireAuth(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		TransactionID   string `json:"transactionId" binding:"required"`
+		TargetAccountID string `json:"targetAccountId" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Data tidak valid", "INVALID_REQUEST", err.Error())
+		return
+	}
+	displayName, _ := middleware.UserName(c)
+	moved, err := h.service.MoveTransaction(c.Request.Context(), userID, displayName, c.Param("id"), req.TargetAccountID, req.TransactionID)
+	if err != nil {
+		mapAccountError(c, err)
+		return
+	}
+	if moved.CategoryCreated {
+		h.repository.InvalidateCategoryCache(moved.target)
+	}
+	response.OK(c, "Transaksi dipindahkan", moved)
 }
 
 // RemoveSharedAccountAccess deletes the workspace (owner) or leaves it (member).

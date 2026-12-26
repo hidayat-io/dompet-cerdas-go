@@ -125,7 +125,8 @@ func (ac *Context) CanMutateRecord(recordCreatorUserID string) bool {
 
 // Service resolves account contexts and Firestore collection references.
 type Service struct {
-	db *firestore.Client
+	db          *firestore.Client
+	attachments AttachmentStore
 }
 
 // NewService constructs an account service backed by the given Firestore client.
